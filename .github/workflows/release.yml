@@ -1,12 +1,13 @@
-# Builds SiliconBoard for macOS, Linux and Windows.
+# Builds SiliconBoard for Linux and Windows and publishes the releases.
 #
-#   * A push to a `release/...` branch, or "Run workflow", builds and tests all
-#     three platforms. The archives are kept with the run for a few days.
+#   * A push to a `release/...` branch, or "Run workflow", builds and tests both
+#     platforms. The archives are kept with the run for a few days.
 #   * A tag such as `v2.0.0` does the same and then publishes a GitHub release
-#     with the three archives and their SHA256SUMS. The text comes from the
-#     section of that version in RELEASE_NOTES.md.
+#     with the archives of all three platforms and their SHA256SUMS. The text
+#     comes from the section of that version in RELEASE_NOTES.md.
 #
-# The archives are made by the package scripts at the repository root.
+# The macOS archive is not built here, because GitHub often has no free Mac.
+# Build it with `./package-macos.sh` and commit it before setting the tag.
 name: Release
 
 on:
@@ -22,16 +23,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
+  # Stops a release early when something was forgotten.
+  check:
+    name: Check the tag
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag with Cargo.toml and look for the macOS archive
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version."
+            exit 1
+          fi
+          if [ ! -f "SiliconBoard-$version-macos-arm64.zip" ]; then
+            echo "::error::SiliconBoard-$version-macos-arm64.zip is not in the repository."
+            exit 1
+          fi
+
+  test:
+    name: Test ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            os: macos-15
           # An older Ubuntu, so that the program also starts with an older glibc.
           - name: linux-x86_64
             os: ubuntu-22.04
@@ -42,25 +63,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare the tag with the version in Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version."
-            exit 1
-          fi
-
       - name: Install the Linux libraries and a test engine
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev stockfish
-
-      - name: Install a test engine
-        if: runner.os == 'macOS'
-        run: brew install stockfish
 
       - name: Rust
         shell: bash
@@ -70,7 +77,7 @@ jobs:
           cargo fetch --locked
 
       - name: Test
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: cargo test --locked
 
       # There is no engine on the Windows runner, so the tests that need one
@@ -80,9 +87,36 @@ jobs:
         run: |
           cargo test --locked -- --skip app:: --skip engine::
 
-      - name: Package for macOS
-        if: runner.os == 'macOS'
-        run: ./package-macos.sh --no-install
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An older Ubuntu, so that the program also starts with an older glibc.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x86_64
+            os: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
+
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo fetch --locked
 
       - name: Package for Linux
         if: runner.os == 'Linux'
@@ -112,7 +146,7 @@ jobs:
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [check, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -128,6 +162,7 @@ jobs:
 
       - name: Write the checksums and the text
         run: |
+          cp "SiliconBoard-${GITHUB_REF_NAME#v}-macos-arm64.zip" dist/
           test "$(ls dist | wc -l)" -eq 3
           (cd dist && sha256sum SiliconBoard-* > SHA256SUMS && cat SHA256SUMS)
           awk -v heading="## $GITHUB_REF_NAME" \

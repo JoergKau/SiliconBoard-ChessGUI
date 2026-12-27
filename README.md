@@ -55,10 +55,10 @@ packaged form differs:
 | Windows (x86-64) | `SiliconBoard-<version>-windows-x86_64.zip` | unpack, then run `bin\siliconboard.exe` |
 
 Every source release also has GitHub's generated `.tar.gz`/`.zip` archives.
-The archives are built by GitHub Actions (see
-[Packaging a release](#packaging-a-release)), and each release has a
-`SHA256SUMS` file with their checksums. The archives at the repository root are
-those of version 1.4.2.
+The Linux and Windows archives are built by GitHub Actions, the macOS archive on
+a Mac (see [Packaging a release](#packaging-a-release)). Each release has a
+`SHA256SUMS` file with the checksums. The Linux and Windows archives and the
+`SHA256SUMS` at the repository root are those of version 1.4.2.
 
 **macOS first launch:** the app is ad-hoc signed but not notarized, so a
 downloaded copy is quarantined. Right-click the app → **Open**, then confirm
@@ -289,8 +289,8 @@ Two environment variables change logging for one run:
 ## Packaging a release
 
 The macOS, Linux and Windows scripts read the version from `Cargo.toml` and
-print the archive's SHA-256. GitHub Actions runs them for a release; they work
-on your own computer as well.
+print the archive's SHA-256. For a release, GitHub Actions runs the Linux and
+Windows scripts; they work on your own computer as well.
 
 **macOS:**
 
@@ -357,12 +357,13 @@ writes the `.zip` and prints its SHA-256. The folder can be moved anywhere:
 the asset resolver walks up from `bin\siliconboard.exe` to the neighbouring
 `public\` and `PGN\`.
 
-**Publishing:** set the version in `Cargo.toml`, add its section to
-`RELEASE_NOTES.md`, and push a branch `release/<version>`. The workflow
-[`release.yml`](.github/workflows/release.yml) builds and tests all three
-platforms. Then push the tag (for example `v2.0.0`): the workflow builds again
-and publishes a GitHub release with one archive per platform, `SHA256SUMS` and
-the text of that section. Nothing is published when a platform fails.
+**Publishing:** set the version in `Cargo.toml` and add its section to
+`RELEASE_NOTES.md`. Run `./package-macos.sh` on a Mac and commit the zip. A
+branch `release/<version>` lets the workflow
+[`release.yml`](.github/workflows/release.yml) build and test Linux and Windows
+first. Then push the tag (for example `v2.0.0`): the workflow builds again and
+publishes a GitHub release with one archive per platform, `SHA256SUMS` and the
+text of that section. Nothing is published when a step fails.
 
 ## Development
 
