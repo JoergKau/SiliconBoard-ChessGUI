@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "siliconboard"
-version = "1.4.2"
+version = "2.0.0"
 dependencies = [
  "byteorder",
  "chess-scid-rw",

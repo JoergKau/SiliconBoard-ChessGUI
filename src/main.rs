@@ -22,6 +22,7 @@ mod assets;
 mod chess;
 mod database;
 mod engine;
+mod game_analysis;
 mod gui;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -157,6 +158,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         viewport = viewport.with_icon(icon);
     }
     let options = {
+        // Only Windows changes them below.
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut options = eframe::NativeOptions {
             viewport,
             ..Default::default()

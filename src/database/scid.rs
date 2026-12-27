@@ -13,8 +13,8 @@
 //! [`detect`] answers `None` and the UI hides Scid support.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "scid")]
 use super::store::DbError;
 
 /// The two Scid generations we can read.
@@ -71,70 +71,51 @@ pub fn game_count(path: &Path, format: ScidFormat) -> Result<usize, DbError> {
 
 /// Visit every game as PGN text.
 ///
-/// `visit` receives the 0-based game index and the PGN; returning an error
-/// stops the walk. The database is opened for the duration of the call and
+/// `visit` receives the PGN, or the reason why a game cannot be decoded; it
+/// returns `false` to stop the walk. The database is opened for the duration of the call and
 /// dropped afterwards — its RAM footprint is roughly the size of the three
 /// files, so the caller must not keep anything alive beyond this function.
 ///
-/// Returns `Ok(true)` when the user cancelled (the flag is checked between
-/// games) and `Ok(false)` when the whole database was visited.
 #[cfg(feature = "scid")]
 pub fn for_each_game(
     path: &Path,
     format: ScidFormat,
-    cancel: &AtomicBool,
-    mut visit: impl FnMut(usize, &str) -> Result<(), DbError>,
-) -> Result<bool, DbError> {
+    mut visit: impl FnMut(Result<String, String>) -> bool,
+) -> Result<(), DbError> {
     match format {
         ScidFormat::Si4 => {
             let paths = chess_scid_rw::Si4Paths::from_index_path(path);
             let db = chess_scid_rw::Si4Database::open(&paths)
                 .map_err(|err| DbError::Scid(err.to_string()))?;
-            walk(
-                db.game_count(),
-                cancel,
-                |index| db.game_pgn(index),
-                &mut visit,
-            )
+            walk(db.game_count(), |index| db.game_pgn(index), &mut visit);
         }
         ScidFormat::Si5 => {
             let paths = chess_scid_rw::Si5Paths::from_index_path(path);
             let db = chess_scid_rw::Si5Database::open(&paths)
                 .map_err(|err| DbError::Scid(err.to_string()))?;
-            walk(
-                db.game_count(),
-                cancel,
-                |index| db.game_pgn(index),
-                &mut visit,
-            )
+            walk(db.game_count(), |index| db.game_pgn(index), &mut visit);
         }
     }
+    Ok(())
 }
 
-/// Shared loop for both formats: decode, hand over, check the cancel flag.
+/// Shared loop for both formats: decode and hand over.
 #[cfg(feature = "scid")]
 fn walk(
     game_count: usize,
-    cancel: &AtomicBool,
     mut decode: impl FnMut(usize) -> Result<String, chess_scid_rw::GameDecodeError>,
-    visit: &mut impl FnMut(usize, &str) -> Result<(), DbError>,
-) -> Result<bool, DbError> {
+    visit: &mut impl FnMut(Result<String, String>) -> bool,
+) {
     for index in 0..game_count {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(true);
+        // One unreadable game must not end the conversion.
+        let game = decode(index).map_err(|err| {
+            log::warn!("Scid game {index} could not be decoded: {err}");
+            format!("game {}: {err}", index + 1)
+        });
+        if !visit(game) {
+            return;
         }
-        let pgn = match decode(index) {
-            Ok(pgn) => pgn,
-            Err(err) => {
-                // One unreadable game must not end the conversion: the count
-                // is reported at the end and the rest of the file is usable.
-                log::warn!("Scid game {index} could not be decoded: {err}");
-                continue;
-            }
-        };
-        visit(index, &pgn)?;
     }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -163,13 +144,35 @@ mod tests {
 
         assert_eq!(game_count(&path, ScidFormat::Si5).unwrap(), 1);
         let mut seen = Vec::new();
-        let cancelled = for_each_game(&path, ScidFormat::Si5, &AtomicBool::new(false), |i, pgn| {
-            seen.push((i, pgn.to_string()));
-            Ok(())
+        for_each_game(&path, ScidFormat::Si5, |game| {
+            seen.push(game.unwrap());
+            true
         })
         .unwrap();
-        assert!(!cancelled);
         assert_eq!(seen.len(), 1);
-        assert!(seen[0].1.contains("1. e4 e5"));
+        assert!(seen[0].contains("1. e4 e5"));
+    }
+
+    #[cfg(feature = "scid")]
+    #[test]
+    fn a_game_that_cannot_be_decoded_is_handed_over_with_its_reason() {
+        let mut seen = Vec::new();
+        walk(
+            3,
+            |index| match index {
+                1 => Err(chess_scid_rw::GameDecodeError::NullMove),
+                _ => Ok(format!("game {index}")),
+            },
+            &mut |game| {
+                seen.push(game);
+                true
+            },
+        );
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].as_deref(), Ok("game 0"));
+        assert!(seen[1]
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with("game 2:")));
+        assert_eq!(seen[2].as_deref(), Ok("game 2"));
     }
 }

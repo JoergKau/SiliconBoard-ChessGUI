@@ -1,0 +1,153 @@
+# Builds SiliconBoard for macOS, Linux and Windows.
+#
+#   * A push to a `release/...` branch, or "Run workflow", builds and tests all
+#     three platforms. The archives are kept with the run for a few days.
+#   * A tag such as `v2.0.0` does the same and then publishes a GitHub release
+#     with the three archives and their SHA256SUMS. The text comes from the
+#     section of that version in RELEASE_NOTES.md.
+#
+# The archives are made by the package scripts at the repository root.
+name: Release
+
+on:
+  push:
+    branches: ["release/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+          # An older Ubuntu, so that the program also starts with an older glibc.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x86_64
+            os: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag with the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version."
+            exit 1
+          fi
+
+      - name: Install the Linux libraries and a test engine
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev stockfish
+
+      - name: Install a test engine
+        if: runner.os == 'macOS'
+        run: brew install stockfish
+
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo fetch --locked
+
+      - name: Test
+        if: runner.os != 'Windows'
+        run: cargo test --locked
+
+      # There is no engine on the Windows runner, so the tests that need one
+      # are left out.
+      - name: Test without an engine
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked -- --skip app:: --skip engine::
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: ./package-macos.sh --no-install
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: ./package-linux.sh --no-install
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./package-windows.ps1
+
+      # Older archives may be in the repository too: only take this version.
+      - name: Collect the archive
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
+          mkdir dist
+          cp "SiliconBoard-$version-${{ matrix.name }}".* dist/
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SiliconBoard-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the checksums and the text
+        run: |
+          test "$(ls dist | wc -l)" -eq 3
+          (cd dist && sha256sum SiliconBoard-* > SHA256SUMS && cat SHA256SUMS)
+          awk -v heading="## $GITHUB_REF_NAME" \
+            '/^## / { inside = ($0 == heading); next } inside' RELEASE_NOTES.md > notes.md
+          test -s notes.md
+          cat >> notes.md <<EOF
+
+          ## Installing
+
+          - **macOS (Apple Silicon):** unpack, drag \`SiliconBoard.app\` to \`/Applications\`, then right-click → Open on the first launch (the app is ad-hoc signed, not notarized).
+          - **Linux (x86-64):** unpack and run \`bin/siliconboard\` in the folder.
+          - **Windows (x86-64):** unpack and run \`bin\\siliconboard.exe\`.
+
+          Checksums are in \`SHA256SUMS\`. The source of this release is the tag \`$GITHUB_REF_NAME\`.
+          EOF
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "SiliconBoard ${GITHUB_REF_NAME#v}" --notes-file notes.md

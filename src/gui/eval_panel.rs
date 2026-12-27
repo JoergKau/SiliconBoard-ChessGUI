@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::app::StatusLevel;
-use crate::engine::{AnalysisStatus, EngineView, Score};
+use crate::engine::{AnalysisStatus, EngineView, Score, MAX_LINES};
 use crate::gui::menu_bar::MenuAction;
 use crate::gui::theme;
 use crate::tournament::EngineSpec;
@@ -50,13 +50,24 @@ pub struct EvalCard {
     pub view: Option<EngineView>,
     /// File the slot's engine was started from, for the pulldown's tick.
     pub binary_path: Option<PathBuf>,
-    /// Principal variation in SAN, relative to the displayed position.
-    pub pv_san: Arc<Vec<String>>,
+    /// The lines of the search, the best one first. Never empty.
+    pub lines: Vec<CardLine>,
     /// Whether analysis is switched on for this slot (the card's toggle).
     pub running: bool,
     /// Whether the toggle can act on this engine. A loaded engine that does not
     /// play in the current game is shown, but its toggle is disabled.
     pub toggle_enabled: bool,
+}
+
+/// One line of an engine card.
+#[derive(Clone, Debug, Default)]
+pub struct CardLine {
+    /// The evaluation for the side to move in the position searched.
+    pub score: Option<Score>,
+    /// Whether the score is from a lower depth than the line.
+    pub stale: bool,
+    /// The moves in SAN.
+    pub san: Arc<Vec<String>>,
 }
 
 impl EvalCard {
@@ -76,6 +87,9 @@ pub struct EvalSummary {
     /// Engines the cards' pulldowns offer: the loaded A/B files and the files
     /// used last time, as in the tournament window.
     pub engine_choices: Vec<EngineSpec>,
+    /// How many lines each engine shows, and whether that can be changed now.
+    pub line_count: u32,
+    pub analysing: bool,
     /// Outcome text, e.g. `"Unfinished"` or `"Black wins by checkmate"`.
     pub outcome: String,
     /// `Event · Date` of the loaded PGN, shown in blue in place of the outcome.
@@ -99,29 +113,39 @@ pub struct EvalSummary {
 }
 
 /// Draw the dashboard. Returns the menu action requested by a card's toggle,
-/// engine pulldown or Browse item, if one was clicked.
-pub fn show(ui: &mut Ui, summary: &EvalSummary) -> Option<MenuAction> {
+/// engine pulldown or Browse item, if one was clicked. `below_cards` draws what
+/// comes after the engine cards.
+pub fn show(
+    ui: &mut Ui,
+    summary: &EvalSummary,
+    below_cards: impl FnOnce(&mut Ui),
+) -> Option<MenuAction> {
     let mut requested = None;
 
     ui.add_space(4.0);
     // Under the FEN field: a loaded PGN's event and date in the light-blue
     // accent (the NODES tone), otherwise the game's outcome.
-    match &summary.event_and_date {
-        Some(text) => {
-            ui.label(RichText::new(text).color(theme::NEON_CYAN));
-        }
-        None => {
-            ui.label(RichText::new(&summary.outcome).color(theme::NEON_CYAN));
-        }
-    }
+    let heading = summary.event_and_date.as_ref().unwrap_or(&summary.outcome);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if summary.analysing {
+                line_buttons(ui, summary.line_count, &mut requested);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(heading).color(theme::NEON_CYAN)).truncate());
+            });
+        });
+    });
     ui.add_space(6.0);
 
     for card in &summary.cards {
-        if let Some(action) = engine_card(ui, card, &summary.engine_choices, summary.figurines) {
+        if let Some(action) = engine_card(ui, card, summary) {
             requested = Some(action);
         }
         ui.add_space(CARD_GAP);
     }
+
+    below_cards(ui);
 
     // The book box belongs to book play. With Engine → Book moves in games
     // switched off it is not shown at all.
@@ -149,13 +173,9 @@ pub fn show(ui: &mut Ui, summary: &EvalSummary) -> Option<MenuAction> {
 /// One engine card: a header row (toggle, engine pulldown, speed, metrics), a
 /// blue rule, and the score badge with the principal variation. Returns a menu
 /// action when the toggle, the pulldown or Browse is used.
-fn engine_card(
-    ui: &mut Ui,
-    card: &EvalCard,
-    choices: &[EngineSpec],
-    figurines: bool,
-) -> Option<MenuAction> {
+fn engine_card(ui: &mut Ui, card: &EvalCard, summary: &EvalSummary) -> Option<MenuAction> {
     let mut action = None;
+    let choices = &summary.engine_choices;
     let live = card.is_live();
     let letter = slot_letter(card.slot);
     // Convert with the turn of the position this engine searched, not the
@@ -227,9 +247,6 @@ fn engine_card(
                 ui.label(RichText::new(text).color(theme::MUTED));
                 return;
             }
-            let Some(view) = card.view.as_ref() else {
-                return;
-            };
 
             ui.add_space(6.0);
             let (rule, _) =
@@ -237,27 +254,69 @@ fn engine_card(
             ui.painter().rect_filled(rule, 1.0, theme::BLUE);
             ui.add_space(6.0);
 
-            let white_score = view
-                .stats
-                .score
-                .map(|s| white_point_of_view(s, search_white_to_move));
-            let badge = white_score.map_or_else(|| "--".to_string(), format_score_white);
-            let stale = score_is_stale(view.stats.depth, view.stats.score_depth);
-            let tokens = number_pv(
-                search_fullmove,
-                search_white_to_move,
-                card.pv_san.as_slice(),
-            );
-            ui.horizontal_top(|ui| {
-                score_badge(ui, &badge, stale);
-                ui.add_space(4.0);
-                pv_flow(ui, &tokens, figurines);
-            });
+            let shown = if summary.analysing {
+                summary.line_count as usize
+            } else {
+                1
+            };
+            for index in 0..shown {
+                let line = card.lines.get(index).cloned().unwrap_or_default();
+                let score = line
+                    .score
+                    .map(|score| white_point_of_view(score, search_white_to_move))
+                    .map_or_else(|| "--".to_string(), format_score_white);
+                let tokens = number_pv(search_fullmove, search_white_to_move, &line.san);
+                let response = if index == 0 {
+                    ui.horizontal_top(|ui| {
+                        score_badge(ui, &score, line.stale);
+                        ui.add_space(4.0);
+                        pv_flow(ui, &tokens, summary.figurines, PV_LINES)
+                    })
+                } else {
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            RichText::new(format!("{score:>6}"))
+                                .monospace()
+                                .color(theme::MUTED),
+                        );
+                        pv_flow(ui, &tokens, summary.figurines, 1)
+                    })
+                };
+                if response.inner.clicked() && !tokens.is_empty() {
+                    action = Some(MenuAction::AddEngineLine {
+                        slot: card.slot,
+                        line: index,
+                    });
+                }
+            }
         });
     action
 }
 
-/// The engine's name, or its file name when it did not give one.
+/// Choose how many lines the engines show.
+fn line_buttons(ui: &mut Ui, count: u32, requested: &mut Option<MenuAction>) {
+    let more = ui.add_enabled(count < MAX_LINES, egui::Button::new("+").small());
+    if more
+        .on_hover_text("Show one more line per engine")
+        .clicked()
+    {
+        *requested = Some(MenuAction::SetAnalysisLines(count + 1));
+    }
+    let text = if count == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{count} lines")
+    };
+    ui.label(RichText::new(text).small().color(theme::MUTED));
+    let fewer = ui.add_enabled(count > 1, egui::Button::new("−").small());
+    if fewer
+        .on_hover_text("Show one line less per engine")
+        .clicked()
+    {
+        *requested = Some(MenuAction::SetAnalysisLines(count - 1));
+    }
+}
+
 /// The engine pulldown: the loaded A/B engines and the files used last time,
 /// with a tick on the one the slot runs, plus Browse… for another file. This
 /// is the same choice the tournament window offers.
@@ -295,6 +354,7 @@ fn engine_choice_combo(
         });
 }
 
+/// The engine's name, or its file name when it did not give one.
 fn engine_name(view: &EngineView) -> String {
     view.name
         .clone()
@@ -379,7 +439,7 @@ fn metrics_width() -> f32 {
 /// True when the displayed depth has moved past the depth the score came from.
 /// Engines may send `info depth 21` with no score after a scored depth 20 line;
 /// the score is then older than the rest of the card and is shown greyed out.
-fn score_is_stale(depth: Option<u32>, score_depth: Option<u32>) -> bool {
+pub fn score_is_stale(depth: Option<u32>, score_depth: Option<u32>) -> bool {
     matches!((depth, score_depth), (Some(depth), Some(scored)) if scored < depth)
 }
 
@@ -439,14 +499,15 @@ fn score_badge(ui: &mut Ui, text: &str, stale: bool) {
 }
 
 /// The principal variation as wrapped text: move numbers are muted, moves use
-/// the text colour. At most [`PV_LINES`] lines are shown; the rest is replaced
-/// by "…", and the full line is available as a tooltip.
-fn pv_flow(ui: &mut Ui, tokens: &[String], figurines: bool) {
-    // Always reserve both PV rows, so a card does not grow from one line to
-    // two (and shove the other card) when a longer PV arrives.
-    let size = Vec2::new(ui.available_width(), PV_LINES as f32 * pv_row_height(ui));
+/// the text colour. At most `rows` rows are shown; the rest is replaced by
+/// "…", and the full line is available as a tooltip. A click adds the line to
+/// the game.
+fn pv_flow(ui: &mut Ui, tokens: &[String], figurines: bool, rows: usize) -> egui::Response {
+    // Always reserve all rows, so a card does not grow (and shove the other
+    // card) when a longer PV arrives.
+    let size = Vec2::new(ui.available_width(), rows as f32 * pv_row_height(ui));
     if tokens.is_empty() {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
         let small = ui
             .style()
             .text_styles
@@ -460,18 +521,19 @@ fn pv_flow(ui: &mut Ui, tokens: &[String], figurines: bool) {
             small,
             theme::MUTED,
         );
-        return;
+        return response;
     }
-    let job = pv_job(ui, tokens, figurines);
+    let job = pv_job(ui, tokens, figurines, rows);
     // Paint the laid-out galley directly: `Label` would replace the wrap
     // settings (and with them the two-line limit) with its own.
     let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     ui.painter().galley(rect.min, galley, theme::TEXT);
     // Built only when the card is hovered, not on every frame.
     response.on_hover_ui(|ui| {
         ui.label(tokens.join(" "));
-    });
+        ui.label(RichText::new("Click to add this line to the game").color(theme::MUTED));
+    })
 }
 
 /// Height of one PV row, measured from a probe that mixes the two fonts a row
@@ -490,9 +552,9 @@ fn pv_row_height(ui: &Ui) -> f32 {
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)).size().y
 }
 
-/// Lay the PV out as one wrapped text job, truncated after [`PV_LINES`] rows.
+/// Lay the PV out as one wrapped text job, truncated after `rows` rows.
 /// Piece letters use figurines when the setting is on.
-fn pv_job(ui: &Ui, tokens: &[String], figurines: bool) -> egui::text::LayoutJob {
+fn pv_job(ui: &Ui, tokens: &[String], figurines: bool, rows: usize) -> egui::text::LayoutJob {
     let body = ui
         .style()
         .text_styles
@@ -502,7 +564,7 @@ fn pv_job(ui: &Ui, tokens: &[String], figurines: bool) -> egui::text::LayoutJob 
 
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = ui.available_width();
-    job.wrap.max_rows = PV_LINES;
+    job.wrap.max_rows = rows;
     job.wrap.overflow_character = Some('…');
     for (index, token) in tokens.iter().enumerate() {
         if index > 0 {
@@ -730,7 +792,7 @@ mod tests {
             let tokens = number_pv(1, true, &words);
             let galley = ui
                 .ctx()
-                .fonts_mut(|fonts| fonts.layout_job(pv_job(ui, &tokens, false)));
+                .fonts_mut(|fonts| fonts.layout_job(pv_job(ui, &tokens, false, PV_LINES)));
             rows = galley.rows.len();
             elided = galley.elided;
         });

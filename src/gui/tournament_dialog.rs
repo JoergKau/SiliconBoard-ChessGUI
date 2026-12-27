@@ -16,8 +16,8 @@ use crate::chess::clock::{TimeControl, TimeMode};
 use crate::gui::options_dialog::section_heading;
 use crate::gui::theme;
 use crate::tournament::{
-    time_control_tag, BookOrder, EngineSpec, OpeningBookConfig, TournamentConfig, TournamentFormat,
-    TournamentStatus,
+    time_control_label, BookOrder, EngineSpec, OpeningBookConfig, TournamentConfig,
+    TournamentFormat, TournamentStatus,
 };
 
 /// Height of a field or button in the dialog.
@@ -490,7 +490,7 @@ impl TournamentDialog {
                 ui.add(DragValue::new(&mut self.inc_sec).range(0..=60).suffix(" s"));
             });
         }
-        let tag = time_control_tag(&self.draft_time_control());
+        let tag = time_control_label(&self.draft_time_control());
         ui.horizontal(|ui| {
             ui.add_space(LABEL_WIDTH + 6.0);
             ui.label(

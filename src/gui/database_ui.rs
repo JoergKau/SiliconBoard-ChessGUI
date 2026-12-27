@@ -7,8 +7,8 @@
 //! channel, never on the UI thread.
 //!
 //! Flow:
-//!   * **New** — name, description and a PGN (or Scid) file; `Create` starts
-//!     the import and the dialog shows its progress.
+//!   * **New** — name, description and maybe a PGN (or Scid) file; `Create`
+//!     starts the import and the dialog shows its progress.
 //!   * **Overview** — the headline counts, `Open database` and the housekeeping
 //!     actions from the design: remove duplicates, remove empty games, add
 //!     games, export to PGN.
@@ -19,16 +19,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
+use crate::chess::GameState;
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, RichText, ScrollArea, Sense, Vec2,
 };
-use shakmaty::{
-    fen::Fen, zobrist::Zobrist64, CastlingMode, Chess, EnPassantMode, FromSetup, Position,
-};
 
 use crate::database::{
-    DatabaseInfo, DbStats, GameFilter, GameRow, JobProgress, ResultMask, SideFilter, SortDir,
-    SortKey,
+    parse_eco_range, DatabaseInfo, DbStats, GameFilter, GameRow, JobProgress, Material,
+    PositionTarget, ResultMask, SideFilter, SortDir, SortKey,
 };
 use crate::gui::theme;
 
@@ -216,8 +214,8 @@ pub enum DbAction {
         title: String,
         /// `db_info.description`.
         description: String,
-        /// PGN or Scid file to import.
-        source: PathBuf,
+        /// PGN or Scid file to import; none for an empty database.
+        source: Option<PathBuf>,
         /// The `.sbd` file the user chose to write.
         target: PathBuf,
     },
@@ -239,10 +237,6 @@ pub enum DbAction {
     RevealInFileManager,
     /// Delete the database file (after the inline confirmation).
     DeleteDatabase,
-    /// Rebuild the position index of the open database.
-    RebuildPositions,
-    /// Delete the position index and compact the database file.
-    RemovePositions,
     /// Append the next page to the table (infinite scroll).
     LoadMore,
     /// Jump to a zero-based page (the ◀ / ▶ buttons).
@@ -251,6 +245,8 @@ pub enum DbAction {
     Sort(SortKey),
     /// Load this game onto the board.
     LoadGame(i64),
+    /// Delete this game.
+    DeleteGame(i64),
     /// Cancel the running job.
     CancelJob,
 }
@@ -282,6 +278,16 @@ pub struct FilterForm {
     pub year_from: String,
     /// Last year, as typed.
     pub year_to: String,
+    /// ECO code or range.
+    pub eco: String,
+    /// Fewest moves, as typed.
+    pub moves_min: String,
+    /// Most moves, as typed.
+    pub moves_max: String,
+    /// Annotator name fragment.
+    pub annotator: String,
+    /// Material such as `KRP-KR`.
+    pub material: String,
     /// FEN of the position the game must contain.
     pub fen: String,
 }
@@ -300,14 +306,19 @@ impl Default for FilterForm {
             black: true,
             year_from: String::new(),
             year_to: String::new(),
+            eco: String::new(),
+            moves_min: String::new(),
+            moves_max: String::new(),
+            annotator: String::new(),
+            material: String::new(),
             fen: String::new(),
         }
     }
 }
 
 impl FilterForm {
-    /// Build the query filter. An unparsable FEN is reported so the caller can
-    /// keep the old search instead of silently searching for nothing.
+    /// Build the query filter. A field that cannot be read is reported, so the
+    /// caller can keep the old search instead of searching for something else.
     pub fn build(&self) -> (GameFilter, Option<String>) {
         let elo = |text: &str| -> Option<u16> {
             let digits: String = text.chars().filter(char::is_ascii_digit).collect();
@@ -320,20 +331,24 @@ impl FilterForm {
                 .ok()
                 .filter(|year| (1000..=9999).contains(year))
         };
-        let mut error = None;
-        let position = if self.fen.trim().is_empty() {
-            None
-        } else {
-            match position_hash(&self.fen) {
-                Some(hash) => Some(hash),
-                None => {
-                    error = Some(
-                        "That FEN cannot be read — the position filter is unchanged.".to_string(),
-                    );
-                    None
-                }
-            }
+        let moves = |text: &str| -> Option<u32> {
+            let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+            digits.parse::<u32>().ok().filter(|moves| *moves > 0)
         };
+        let mut error = None;
+        let position = read_field(&self.fen, position_target, &mut error, "That FEN");
+        let material = read_field(
+            &self.material,
+            Material::parse,
+            &mut error,
+            "That material (write it like KRP-KR)",
+        );
+        let eco = read_field(
+            &self.eco,
+            parse_eco_range,
+            &mut error,
+            "That ECO code (write B90 or B80-B99)",
+        );
         let filter = GameFilter {
             player: self.player.clone(),
             player_exact: self.player_exact,
@@ -348,6 +363,11 @@ impl FilterForm {
             },
             year_from: year(&self.year_from),
             year_to: year(&self.year_to),
+            eco,
+            moves_min: moves(&self.moves_min),
+            moves_max: moves(&self.moves_max),
+            annotator: self.annotator.trim().to_string(),
+            material,
             position,
             include_deleted: false,
         };
@@ -358,6 +378,24 @@ impl FilterForm {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Read a filter field. An empty one is no filter; one that `parse` does not
+/// understand is described in `error`.
+fn read_field<T>(
+    text: &str,
+    parse: impl Fn(&str) -> Option<T>,
+    error: &mut Option<String>,
+    what: &str,
+) -> Option<T> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let value = parse(text);
+    if value.is_none() {
+        *error = Some(format!("{what} cannot be read. The search is unchanged."));
+    }
+    value
 }
 
 /// Turn a database name into a safe file stem (`My games 2026` → `My-games-2026`).
@@ -376,17 +414,11 @@ pub fn sanitize_stem(name: &str) -> String {
     stem
 }
 
-/// Polyglot key of a FEN, exposed for the database diagnostics test.
-#[cfg(test)]
-pub fn position_hash_for_tests(fen: &str) -> Option<u64> {
-    position_hash(fen)
-}
-
-/// Polyglot key of a FEN, or `None` when it does not parse.
-fn position_hash(fen: &str) -> Option<u64> {
-    let parsed = Fen::from_ascii(fen.trim().as_bytes()).ok()?;
-    let chess = Chess::from_setup(parsed.into_setup(), CastlingMode::Standard).ok()?;
-    Some(chess.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0)
+/// The position of a FEN, or `None` when it does not parse.
+pub fn position_target(fen: &str) -> Option<PositionTarget> {
+    GameState::from_fen(fen.trim())
+        .ok()
+        .map(|game| PositionTarget::from(&game))
 }
 
 /// All state of the database windows.
@@ -397,6 +429,9 @@ pub struct DatabaseUi {
     /// spinner is rendered even when no database window is otherwise open, so
     /// a large file never looks as if the open command was ignored.
     pub opening: Option<PathBuf>,
+    /// How far the conversion of that database is, when it is from an older
+    /// build.
+    pub converting: Option<JobProgress>,
     /// Which one.
     pub screen: DbScreen,
     /// New-database form: name.
@@ -412,12 +447,9 @@ pub struct DatabaseUi {
     pub target_edited: bool,
     /// Whether the overview asks "really delete this file?".
     pub confirm_delete: bool,
-    /// Index positions while importing (slower, enables the position filter).
-    ///
-    /// Off by default: the index stores one row per ply, so it can dwarf the
-    /// games themselves. It is an opt-in for users who search by position.
-    pub index_positions: bool,
-    /// Validate every move while importing (slow, for hand-kept files).
+    /// The game the browser asks "really delete?" about.
+    pub confirm_delete_game: Option<i64>,
+    /// Skip games with an illegal move while importing.
     pub validate_moves: bool,
     /// The loaded database, once open.
     pub info: Option<DatabaseInfo>,
@@ -468,6 +500,7 @@ impl Default for DatabaseUi {
         Self {
             visible: false,
             opening: None,
+            converting: None,
             screen: DbScreen::Overview,
             new_name: String::new(),
             new_description: String::new(),
@@ -475,7 +508,7 @@ impl Default for DatabaseUi {
             new_target: None,
             target_edited: false,
             confirm_delete: false,
-            index_positions: false,
+            confirm_delete_game: None,
             validate_moves: false,
             info: None,
             stats: None,
@@ -520,7 +553,7 @@ impl DatabaseUi {
         // window. It is independent of `visible`: the user picked a file, so
         // the spinner must appear even when no database window is open.
         if let Some(path) = self.opening.clone() {
-            Self::show_opening(ctx, &path);
+            Self::show_opening(ctx, &path, self.converting);
         }
         action
     }
@@ -529,7 +562,7 @@ impl DatabaseUi {
     /// queried. Reading a multi-gigabyte `.sbd` can take seconds, and the
     /// native file dialog closes immediately, so without this the user has no
     /// sign that the open command was accepted.
-    fn show_opening(ctx: &egui::Context, path: &std::path::Path) {
+    fn show_opening(ctx: &egui::Context, path: &std::path::Path, converting: Option<JobProgress>) {
         let name = path.file_name().map_or_else(
             || "database".to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -549,11 +582,19 @@ impl DatabaseUi {
                     );
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Reading games, players and events.")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                );
+                let activity = match converting {
+                    Some(JobProgress {
+                        games,
+                        total_games: Some(total),
+                        ..
+                    }) => format!(
+                        "Converting to the smaller format of this version: {} of {} games.",
+                        grouped_number(games),
+                        grouped_number(total)
+                    ),
+                    _ => "Reading games, players and events.".to_string(),
+                };
+                ui.label(RichText::new(activity).size(12.0).color(theme::MUTED));
                 ui.label(
                     RichText::new(path.display().to_string())
                         .size(11.0)
@@ -586,6 +627,7 @@ impl DatabaseUi {
     /// Show the overview for a freshly opened database.
     pub fn show_loaded(&mut self, info: DatabaseInfo, stats: DbStats) {
         self.opening = None;
+        self.converting = None;
         self.info = Some(info);
         self.stats = Some(stats);
         self.screen = DbScreen::Overview;
@@ -646,7 +688,7 @@ impl DatabaseUi {
             .show(ctx, |ui| {
                 window_body(ui, |ui| {
                     ui.label(
-                        RichText::new("Create a database from a PGN file!")
+                        RichText::new("Create a database, empty or from a PGN file")
                             .size(16.0)
                             .strong()
                             .color(theme::NEON_GREEN),
@@ -675,9 +717,9 @@ impl DatabaseUi {
                             .hint_text("optional"),
                     );
                     ui.add_space(6.0);
-                    ui.label(RichText::new("PGN file *").size(14.0).color(theme::MUTED));
+                    ui.label(RichText::new("PGN file").size(14.0).color(theme::MUTED));
                     let source_text = self.new_source.as_ref().map_or_else(
-                        || "Click to select the PGN file".to_string(),
+                        || "None: the database starts empty".to_string(),
                         |path| path.display().to_string(),
                     );
                     ui.horizontal(|ui| {
@@ -729,15 +771,8 @@ impl DatabaseUi {
                     });
                     ui.add_space(6.0);
                     ui.checkbox(
-                        &mut self.index_positions,
-                        RichText::new(
-                            "Index positions (enables the position filter; makes the file much larger)",
-                        )
-                        .size(13.0),
-                    );
-                    ui.checkbox(
                         &mut self.validate_moves,
-                        RichText::new("Validate every move while importing (slow)").size(13.0),
+                        RichText::new("Skip games with illegal moves").size(13.0),
                     );
                     if let Some((error, text)) = &self.message {
                         ui.add_space(4.0);
@@ -756,7 +791,6 @@ impl DatabaseUi {
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         let ready = !self.new_name.trim().is_empty()
-                            && self.new_source.is_some()
                             && self.new_target.is_some()
                             && self.job.is_none();
                         // Yellow like Cancel once the form is complete; while a
@@ -774,13 +808,11 @@ impl DatabaseUi {
                             )
                             .clicked()
                         {
-                            if let (Some(source), Some(target)) =
-                                (self.new_source.clone(), self.new_target.clone())
-                            {
+                            if let Some(target) = self.new_target.clone() {
                                 action = DbAction::Create {
                                     title: self.new_name.trim().to_string(),
                                     description: self.new_description.trim().to_string(),
-                                    source,
+                                    source: self.new_source.clone(),
                                     target,
                                 };
                             }
@@ -815,225 +847,205 @@ impl DatabaseUi {
             .open(&mut open)
             .show(ctx, |ui| {
                 window_body(ui, |ui| {
-                let Some(info) = self.info.as_ref() else {
-                    ui.label(RichText::new("No database is open.").color(theme::MUTED));
-                    return;
-                };
-                let stats = self.stats.unwrap_or_default();
-                // Name and game count are the headline: both in the palette's
-                // evaluation green, with the count grouped for the locale.
-                ui.label(
-                    RichText::new(format!(
-                        "{} #{} games",
-                        info.title,
-                        grouped_number(stats.games)
-                    ))
-                    .size(20.0)
-                    .strong()
-                    .color(theme::NEON_GREEN),
-                );
-                if !info.description.is_empty() {
-                    ui.label(
-                        RichText::new(&info.description)
-                            .size(14.0)
-                            .color(theme::MUTED),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Saved in:").size(12.0).color(theme::MUTED));
-                    ui.label(
-                        RichText::new(info.path.display().to_string())
-                            .size(12.0)
-                            .color(theme::TEXT),
-                    );
-                    let reveal_label = if cfg!(target_os = "macos") {
-                        "Reveal in Finder"
-                    } else {
-                        "Show in file manager"
+                    let Some(info) = self.info.as_ref() else {
+                        ui.label(RichText::new("No database is open.").color(theme::MUTED));
+                        return;
                     };
-                    if ui
-                        .add(Button::new(reveal_label).min_size(Vec2::new(160.0, 22.0)))
-                        .clicked()
-                    {
-                        action = DbAction::RevealInFileManager;
-                    }
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (label, value) in [
-                        ("GAMES", stats.games),
-                        ("PLAYERS", stats.players),
-                        ("EVENTS", stats.events),
-                    ] {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(label).size(12.0).strong().color(theme::MUTED));
-                            ui.label(
-                                RichText::new(grouped_number(value))
-                                    .size(22.0)
-                                    .strong()
-                                    .color(theme::NEON_GREEN),
-                            );
-                        });
-                        ui.add_space(40.0);
-                    }
-                });
-                ui.add_space(10.0);
-                if ui
-                    .add(
-                        Button::new(
-                            RichText::new("Open database  →")
-                                .size(16.0)
-                                .color(theme::ALERT_YELLOW),
-                        )
-                        .min_size(Vec2::new(ui.available_width(), 36.0)),
-                    )
-                    .clicked()
-                {
-                    action = DbAction::Explore;
-                }
-                ui.add_space(10.0);
-                ui.separator();
-                ui.label(
-                    RichText::new("Batch delete")
-                        .size(14.0)
+                    let stats = self.stats.unwrap_or_default();
+                    // Name and game count are the headline: both in the palette's
+                    // evaluation green, with the count grouped for the locale.
+                    ui.label(
+                        RichText::new(format!(
+                            "{} #{} games",
+                            info.title,
+                            grouped_number(stats.games)
+                        ))
+                        .size(20.0)
                         .strong()
-                        .color(theme::TEXT),
-                );
-                ui.label(
-                    RichText::new("These actions remove games from the database. Use with care.")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Remove Duplicates").min_size(Vec2::new(160.0, 30.0)))
-                        .clicked()
-                    {
-                        action = DbAction::RemoveDuplicates;
+                        .color(theme::NEON_GREEN),
+                    );
+                    if !info.description.is_empty() {
+                        ui.label(
+                            RichText::new(&info.description)
+                                .size(14.0)
+                                .color(theme::MUTED),
+                        );
                     }
-                    if ui
-                        .add(Button::new("Remove Empty Games").min_size(Vec2::new(170.0, 30.0)))
-                        .clicked()
-                    {
-                        action = DbAction::RemoveEmptyGames;
-                    }
-                });
-                ui.add_space(10.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Rebuild position index").min_size(Vec2::new(200.0, 28.0)))
-                        .on_hover_text(
-                            "Indexes every position of every game, so the Position filter finds any FEN",
-                        )
-                        .clicked()
-                    {
-                        action = DbAction::RebuildPositions;
-                    }
-                    if ui
-                        .add(Button::new("Remove position index").min_size(Vec2::new(200.0, 28.0)))
-                        .on_hover_text(
-                            "Deletes the position index and compacts the file; the Position filter stops working until the index is rebuilt",
-                        )
-                        .clicked()
-                    {
-                        action = DbAction::RemovePositions;
-                    }
-                });
-                ui.add_space(10.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Add Games").min_size(Vec2::new(140.0, 30.0)))
-                        .on_hover_text("Import another PGN file into this database")
-                        .clicked()
-                    {
-                        action = DbAction::AddGames;
-                    }
-                    if ui
-                        .add(Button::new("Export to PGN").min_size(Vec2::new(150.0, 30.0)))
-                        .clicked()
-                    {
-                        action = DbAction::ExportPgn;
-                    }
-                });
-                self.progress_strip(ui, &mut action);
-                if let Some((error, text)) = &self.message {
                     ui.add_space(4.0);
-                    ui.colored_label(
-                        if *error {
-                            theme::DANGER_RED
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Saved in:").size(12.0).color(theme::MUTED));
+                        ui.label(
+                            RichText::new(info.path.display().to_string())
+                                .size(12.0)
+                                .color(theme::TEXT),
+                        );
+                        let reveal_label = if cfg!(target_os = "macos") {
+                            "Reveal in Finder"
                         } else {
-                            theme::TEXT
-                        },
-                        RichText::new(text).size(13.0),
-                    );
-                }
-                ui.add_space(18.0);
-                if self.confirm_delete {
-                    ui.colored_label(
-                        theme::DANGER_RED,
-                        RichText::new(
-                            "Delete this database file? The games in it are gone for good.",
-                        )
-                        .size(13.0),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                            "Show in file manager"
+                        };
                         if ui
-                            .add(
-                                Button::new(RichText::new("Delete").color(theme::DANGER_RED))
-                                    .min_size(Vec2::new(110.0, 30.0)),
-                            )
+                            .add(Button::new(reveal_label).min_size(Vec2::new(160.0, 22.0)))
                             .clicked()
                         {
-                            action = DbAction::DeleteDatabase;
-                        }
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("Cancel").color(theme::ALERT_YELLOW),
-                                )
-                                .min_size(Vec2::new(110.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            self.confirm_delete = false;
+                            action = DbAction::RevealInFileManager;
                         }
                     });
-                } else {
-                    // Both housekeeping buttons sit on the right, spaced away
-                    // from the content above. Their labels are yellow, and the
-                    // wide destructive button left-aligns its text.
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if left_aligned_button(
-                                ui,
-                                "Delete database…",
-                                Vec2::new(210.0, 30.0),
-                                theme::ALERT_YELLOW,
+                        for (label, value) in [
+                            ("GAMES", stats.games),
+                            ("PLAYERS", stats.players),
+                            ("EVENTS", stats.events),
+                        ] {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(label).size(12.0).strong().color(theme::MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(grouped_number(value))
+                                        .size(22.0)
+                                        .strong()
+                                        .color(theme::NEON_GREEN),
+                                );
+                            });
+                            ui.add_space(40.0);
+                        }
+                    });
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Open database  →")
+                                    .size(16.0)
+                                    .color(theme::ALERT_YELLOW),
                             )
+                            .min_size(Vec2::new(ui.available_width(), 36.0)),
+                        )
+                        .clicked()
+                    {
+                        action = DbAction::Explore;
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Batch delete")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "These actions remove games from the database. Use with care.",
+                        )
+                        .size(12.0)
+                        .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Remove Duplicates").min_size(Vec2::new(160.0, 30.0)))
                             .clicked()
-                            {
-                                self.confirm_delete = true;
-                            }
-                            ui.add_space(12.0);
+                        {
+                            action = DbAction::RemoveDuplicates;
+                        }
+                        if ui
+                            .add(Button::new("Remove Empty Games").min_size(Vec2::new(170.0, 30.0)))
+                            .clicked()
+                        {
+                            action = DbAction::RemoveEmptyGames;
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Add Games").min_size(Vec2::new(140.0, 30.0)))
+                            .on_hover_text("Import another PGN file into this database")
+                            .clicked()
+                        {
+                            action = DbAction::AddGames;
+                        }
+                        if ui
+                            .add(Button::new("Export to PGN").min_size(Vec2::new(150.0, 30.0)))
+                            .clicked()
+                        {
+                            action = DbAction::ExportPgn;
+                        }
+                    });
+                    self.progress_strip(ui, &mut action);
+                    if let Some((error, text)) = &self.message {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            if *error {
+                                theme::DANGER_RED
+                            } else {
+                                theme::TEXT
+                            },
+                            RichText::new(text).size(13.0),
+                        );
+                    }
+                    ui.add_space(18.0);
+                    if self.confirm_delete {
+                        ui.colored_label(
+                            theme::DANGER_RED,
+                            RichText::new(
+                                "Delete this database file? The games in it are gone for good.",
+                            )
+                            .size(13.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
                             if ui
                                 .add(
-                                    Button::new(
-                                        RichText::new("Close").color(theme::ALERT_YELLOW),
-                                    )
-                                    .min_size(Vec2::new(100.0, 30.0)),
+                                    Button::new(RichText::new("Delete").color(theme::DANGER_RED))
+                                        .min_size(Vec2::new(110.0, 30.0)),
                                 )
                                 .clicked()
                             {
-                                action = DbAction::Close;
+                                action = DbAction::DeleteDatabase;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("Cancel").color(theme::ALERT_YELLOW))
+                                        .min_size(Vec2::new(110.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.confirm_delete = false;
                             }
                         });
-                    });
-                }
+                    } else {
+                        // Both housekeeping buttons sit on the right, spaced away
+                        // from the content above. Their labels are yellow, and the
+                        // wide destructive button left-aligns its text.
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if left_aligned_button(
+                                    ui,
+                                    "Delete database…",
+                                    Vec2::new(210.0, 30.0),
+                                    theme::ALERT_YELLOW,
+                                )
+                                .clicked()
+                                {
+                                    self.confirm_delete = true;
+                                }
+                                ui.add_space(12.0);
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("Close").color(theme::ALERT_YELLOW),
+                                        )
+                                        .min_size(Vec2::new(100.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = DbAction::Close;
+                                }
+                            });
+                        });
+                    }
                 });
             });
         if !open {
@@ -1126,6 +1138,7 @@ impl DatabaseUi {
                             );
                         });
                     });
+                    self.selection_bar(ui, &mut action);
                     if let Some((error, text)) = &self.message {
                         ui.colored_label(
                             if *error {
@@ -1145,12 +1158,52 @@ impl DatabaseUi {
         action
     }
 
-    /// The two-row filter strip.
+    /// What can be done with the selected game.
+    fn selection_bar(&mut self, ui: &mut egui::Ui, action: &mut DbAction) {
+        let selected = self
+            .selected
+            .filter(|id| self.rows.iter().any(|row| row.id == *id));
+        self.confirm_delete_game = self.confirm_delete_game.filter(|id| selected == Some(*id));
+        ui.horizontal(|ui| {
+            if let Some(id) = self.confirm_delete_game {
+                ui.colored_label(
+                    theme::DANGER_RED,
+                    format!("Delete game {id} from the database for good?"),
+                );
+                if ui
+                    .button(RichText::new("Delete").color(theme::DANGER_RED))
+                    .clicked()
+                {
+                    self.confirm_delete_game = None;
+                    *action = DbAction::DeleteGame(id);
+                }
+                if ui.button("Keep").clicked() {
+                    self.confirm_delete_game = None;
+                }
+                return;
+            }
+            let load = ui.add_enabled(selected.is_some(), Button::new("Load game"));
+            let delete = ui.add_enabled(selected.is_some(), Button::new("Delete game…"));
+            let Some(id) = selected else {
+                return;
+            };
+            if load.clicked() {
+                *action = DbAction::LoadGame(id);
+            }
+            if delete.clicked() {
+                self.confirm_delete_game = Some(id);
+            }
+        });
+    }
+
+    /// The three-row filter strip.
     ///
     /// A caption and the typed value turn yellow as soon as that field really
     /// filters something, so the eye can see the active parts of a search at a
     /// glance. Typing in Player opens the name suggestion popup.
     fn filter_bar(&mut self, ui: &mut egui::Ui, board_fen: &str, action: &mut DbAction) {
+        // Whether a field was left; with Enter, that starts the search.
+        let mut left = false;
         let player_response = ui
             .horizontal(|ui| {
                 filter_label(
@@ -1183,10 +1236,16 @@ impl DatabaseUi {
                 let elo_active =
                     !self.form.elo_min.trim().is_empty() || !self.form.elo_max.trim().is_empty();
                 filter_label(ui, "Elo", elo_active);
-                ui.add(filter_text_edit(&mut self.form.elo_min, 70.0, "min"));
-                ui.add(filter_text_edit(&mut self.form.elo_max, 70.0, "max"));
+                left |= ui
+                    .add(filter_text_edit(&mut self.form.elo_min, 70.0, "min"))
+                    .lost_focus();
+                left |= ui
+                    .add(filter_text_edit(&mut self.form.elo_max, 70.0, "max"))
+                    .lost_focus();
                 filter_label(ui, "Event", !self.form.event.trim().is_empty());
-                ui.add(filter_text_edit(&mut self.form.event, 170.0, "event"));
+                left |= ui
+                    .add(filter_text_edit(&mut self.form.event, 170.0, "event"))
+                    .lost_focus();
                 response
             })
             .inner;
@@ -1206,6 +1265,7 @@ impl DatabaseUi {
                 *action = DbAction::SuggestPlayers(fragment);
             }
         }
+        left |= player_response.lost_focus();
         self.player_suggestion_popup(&player_response);
 
         ui.horizontal(|ui| {
@@ -1222,25 +1282,59 @@ impl DatabaseUi {
             let date_active =
                 !self.form.year_from.trim().is_empty() || !self.form.year_to.trim().is_empty();
             filter_label(ui, "Date", date_active);
-            ui.add(filter_text_edit(&mut self.form.year_from, 60.0, "from"));
-            ui.add(filter_text_edit(&mut self.form.year_to, 60.0, "to"));
+            left |= ui
+                .add(filter_text_edit(&mut self.form.year_from, 60.0, "from"))
+                .lost_focus();
+            left |= ui
+                .add(filter_text_edit(&mut self.form.year_to, 60.0, "to"))
+                .lost_focus();
             ui.add_space(8.0);
             filter_label(ui, "Position", !self.form.fen.trim().is_empty());
-            ui.add(filter_text_edit(&mut self.form.fen, 210.0, "FEN"));
+            left |= ui
+                .add(filter_text_edit(&mut self.form.fen, 210.0, "FEN"))
+                .lost_focus();
             if ui.button("Use board").clicked() {
                 self.form.fen = board_fen.to_string();
             }
+        });
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let form = &mut self.form;
+            filter_label(ui, "ECO", !form.eco.trim().is_empty());
+            left |= ui
+                .add(filter_text_edit(&mut form.eco, 80.0, "B80-B99"))
+                .on_hover_text("One code, the start of a code, or a range")
+                .lost_focus();
+            let moves_active =
+                !form.moves_min.trim().is_empty() || !form.moves_max.trim().is_empty();
+            filter_label(ui, "Moves", moves_active);
+            left |= ui
+                .add(filter_text_edit(&mut form.moves_min, 50.0, "min"))
+                .lost_focus();
+            left |= ui
+                .add(filter_text_edit(&mut form.moves_max, 50.0, "max"))
+                .lost_focus();
+            filter_label(ui, "Annotator", !form.annotator.trim().is_empty());
+            left |= ui
+                .add(filter_text_edit(&mut form.annotator, 130.0, "name"))
+                .lost_focus();
+            filter_label(ui, "Material", !form.material.trim().is_empty());
+            left |= ui
+                .add(filter_text_edit(&mut form.material, 110.0, "KRP-KR"))
+                .on_hover_text(
+                    "The pieces of both sides at some point of the game. The colours may be \
+                     the other way round.",
+                )
+                .lost_focus();
+            ui.add_space(8.0);
+            let enter = left && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui
                 .add(Button::new(RichText::new("Apply").strong()))
                 .clicked()
+                || enter
             {
-                let (filter, error) = self.form.build();
-                self.applied = filter;
-                if let Some(error) = error {
-                    self.message = Some((true, error));
-                }
-                self.suggestions_open = false;
-                *action = DbAction::ExploreFilter;
+                self.apply_form(action);
             }
             if ui.button("Clear").clicked() {
                 self.form.clear();
@@ -1250,6 +1344,29 @@ impl DatabaseUi {
                 *action = DbAction::ExploreFilter;
             }
         });
+    }
+
+    /// Search with the fields as they are now.
+    fn apply_form(&mut self, action: &mut DbAction) {
+        self.suggestions_open = false;
+        match self.form.build() {
+            (_, Some(error)) => self.message = Some((true, error)),
+            (filter, None) => {
+                self.message = None;
+                self.applied = filter;
+                *action = DbAction::ExploreFilter;
+            }
+        }
+    }
+
+    /// Show the games with the position `fen`, along with the other filters.
+    pub fn search_position(&mut self, fen: &str) -> DbAction {
+        let mut action = DbAction::None;
+        self.form.fen = fen.to_string();
+        self.apply_form(&mut action);
+        self.visible = true;
+        self.screen = DbScreen::Browser;
+        action
     }
 
     /// The autocomplete list under the Player field. A popup closes on Escape
@@ -1324,8 +1441,9 @@ impl DatabaseUi {
             ("Elo", SortKey::BlackElo, widths[4]),
             ("Date", SortKey::Date, widths[5]),
             ("Result", SortKey::Id, widths[6]),
-            ("Event", SortKey::Id, widths[7]),
-            ("Plies", SortKey::PlyCount, widths[8]),
+            ("ECO", SortKey::Eco, widths[7]),
+            ("Event", SortKey::Id, widths[8]),
+            ("Plies", SortKey::PlyCount, widths[9]),
         ] {
             let rect = egui::Rect::from_min_size(
                 egui::pos2(x, header_rect.top()),
@@ -1365,7 +1483,7 @@ impl DatabaseUi {
                     .color(theme::MUTED),
             );
         }
-        let viewport = (ui.available_height() - 40.0).max(120.0);
+        let viewport = (ui.available_height() - 68.0).max(120.0);
         let out = ScrollArea::vertical()
             .id_salt("db_games")
             .auto_shrink([false, false])
@@ -1397,6 +1515,7 @@ impl DatabaseUi {
                             .map_or_else(String::new, |elo| elo.to_string()),
                         row.date_text(),
                         row.result.clone(),
+                        row.eco.clone(),
                         row.event.clone(),
                         row.ply_count.to_string(),
                     ];
@@ -1468,19 +1587,22 @@ impl DatabaseUi {
 
 /// Column widths that add up to the table width; the Event column takes the
 /// rest so the row always fills the window.
-fn table_widths(total: f32) -> [f32; 9] {
+fn table_widths(total: f32) -> [f32; 10] {
     let number = 56.0;
     let name = (total * 0.16).clamp(120.0, 240.0);
     let elo = 52.0;
     let date = 96.0;
     let result = 68.0;
+    let eco = 52.0;
     let plies = 56.0;
-    let event = (total - number - name * 2.0 - elo * 2.0 - date - result - plies).max(140.0);
-    [number, name, elo, name, elo, date, result, event, plies]
+    let event = (total - number - name * 2.0 - elo * 2.0 - date - result - eco - plies).max(140.0);
+    [
+        number, name, elo, name, elo, date, result, eco, event, plies,
+    ]
 }
 
 /// Draw one row, clipping each cell to its column.
-fn paint_row(ui: &egui::Ui, rect: egui::Rect, widths: &[f32; 9], cells: &[String; 9]) {
+fn paint_row(ui: &egui::Ui, rect: egui::Rect, widths: &[f32; 10], cells: &[String; 10]) {
     let painter = ui.painter();
     let font = egui::FontId::proportional(14.0);
     let mut x = rect.left();
@@ -1556,7 +1678,10 @@ mod tests {
     #[test]
     fn the_standard_start_position_hashes_to_the_polyglot_key() {
         let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        assert_eq!(position_hash(fen), Some(0x463b_9618_1691_fc9c));
+        assert_eq!(
+            position_target(fen).map(|target| target.key),
+            Some(0x463b_9618_1691_fc9c)
+        );
     }
 
     #[test]
@@ -1668,5 +1793,35 @@ mod tests {
             !title.contains("#12123 games"),
             "count must be grouped: {title}"
         );
+    }
+
+    #[test]
+    fn the_new_filter_fields_are_read_and_a_wrong_one_keeps_the_search() {
+        let mut ui = DatabaseUi::default();
+        ui.form.eco = "b8 - b99".to_string();
+        ui.form.moves_min = "20".to_string();
+        ui.form.annotator = " Nunn ".to_string();
+        ui.form.material = "RP-R".to_string();
+        let mut action = DbAction::None;
+        ui.apply_form(&mut action);
+        assert!(matches!(action, DbAction::ExploreFilter));
+        let applied = ui.applied.clone();
+        assert_eq!(applied.eco, Some(("B80".to_string(), "B99".to_string())));
+        assert_eq!((applied.moves_min, applied.moves_max), (Some(20), None));
+        assert_eq!(applied.annotator, "Nunn");
+        assert!(applied.material.is_some());
+
+        let fields: [fn(&mut FilterForm) -> &mut String; 2] =
+            [|form| &mut form.eco, |form| &mut form.material];
+        for field in fields {
+            let before = field(&mut ui.form).clone();
+            *field(&mut ui.form) = "XYZ".to_string();
+            let mut action = DbAction::None;
+            ui.apply_form(&mut action);
+            assert!(matches!(action, DbAction::None));
+            assert!(ui.message.take().is_some_and(|(error, _)| error));
+            assert_eq!(ui.applied, applied);
+            *field(&mut ui.form) = before;
+        }
     }
 }

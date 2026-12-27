@@ -136,6 +136,14 @@ pub struct Clock {
     expired_for: Option<PieceColor>,
 }
 
+/// How far a side may overrun a fixed time per move before it loses on time.
+///
+/// The engine is told to use the whole allowance (`go movetime`), so its
+/// `bestmove` always arrives a little after the allowance has run out: the
+/// search ends on time, then the answer travels through the pipe and waits for
+/// the next frame. Without this margin every such move would lose the game.
+const FIXED_MOVE_GRACE_MS: u64 = 1_000;
+
 impl Clock {
     /// Build a fresh clock from a [`TimeControl`], starting with the given
     /// side to move. By default `turn_started = None`; call
@@ -247,6 +255,23 @@ impl Clock {
         self.control
     }
 
+    /// Whether the running side has used up its time, including the margin a
+    /// fixed time per move allows. [`Self::pause`] then flags it.
+    pub fn time_is_up(&self) -> bool {
+        self.turn_started.is_some_and(|started| {
+            let elapsed = started.elapsed().as_millis() as u64;
+            elapsed >= self.remaining[self.side.index()].saturating_add(self.grace_ms())
+        })
+    }
+
+    /// Overrun allowed before a flag falls: only a fixed time per move has one.
+    fn grace_ms(&self) -> u64 {
+        match self.control.mode {
+            TimeMode::FixedPerMove => FIXED_MOVE_GRACE_MS,
+            TimeMode::SuddenDeath | TimeMode::FischerIncrement => 0,
+        }
+    }
+
     /// The `go` limits that tell an engine how to budget its next move from
     /// this clock. Fixed-per-move sends its allowance as a move time; the
     /// other modes send both remaining times and the increment.
@@ -276,9 +301,10 @@ impl Clock {
         if let Some(started) = self.turn_started.take() {
             let elapsed = started.elapsed().as_millis() as u64;
             let idx = self.side.index();
+            let overrun = elapsed >= self.remaining[idx].saturating_add(self.grace_ms());
             self.remaining[idx] = self.remaining[idx].saturating_sub(elapsed);
             // Detect "just expired" so we can flag without further taps.
-            if self.remaining[idx] == 0 {
+            if overrun {
                 self.expired_for = Some(self.side);
             }
         }
@@ -452,6 +478,27 @@ mod tests {
     fn fixed_per_move_clock_sends_its_allowance_as_a_move_time() {
         let clock = Clock::new(TimeControl::fixed_per_move(10_000), PieceColor::White);
         assert_eq!(clock.go_control(), GoControl::MoveTime(10_000));
+    }
+
+    #[test]
+    fn a_fixed_move_that_arrives_just_after_its_allowance_is_in_time() {
+        let mut clock = Clock::new(TimeControl::fixed_per_move(20), PieceColor::White);
+        clock.start();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(clock.remaining_ms(PieceColor::White), 0);
+        assert!(!clock.time_is_up());
+        assert_eq!(clock.tap(), None, "the engine used its allowance as told");
+        assert_eq!(clock.side, PieceColor::Black);
+    }
+
+    #[test]
+    fn a_fixed_move_far_over_its_allowance_still_loses_on_time() {
+        let mut clock = Clock::new(TimeControl::fixed_per_move(10), PieceColor::White);
+        clock.start();
+        std::thread::sleep(Duration::from_millis(10 + FIXED_MOVE_GRACE_MS + 20));
+        assert!(clock.time_is_up());
+        clock.pause();
+        assert_eq!(clock.flagged(), Some(PieceColor::White));
     }
 
     #[test]

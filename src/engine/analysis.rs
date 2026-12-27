@@ -11,9 +11,56 @@
 
 use std::collections::BTreeMap;
 
+use crate::chess::GameState;
 use crate::engine::protocol::{
-    EngineCommand, EngineEvent, EngineStats, GoControl, Score, UciOption,
+    EngineCommand, EngineEvent, EngineStats, GoControl, UciOption, UciOptionKind,
 };
+
+/// The option for the number of lines. The session sets it for each search.
+pub const MULTI_PV: &str = "MultiPV";
+
+/// The position an engine searches, together with the moves that led to it.
+///
+/// The FEN alone would describe the board, but not which positions occurred
+/// before. An engine that gets only the FEN cannot see a threefold repetition
+/// coming and repeats won positions into a draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPosition {
+    /// FEN of the position to search.
+    pub fen: String,
+    /// FEN the moves start from.
+    pub start_fen: String,
+    /// UCI moves from `start_fen` to `fen`; empty when the two are the same.
+    pub moves: Vec<String>,
+}
+
+impl From<&GameState> for SearchPosition {
+    /// The game's position at its cursor, with the moves before it.
+    fn from(game: &GameState) -> Self {
+        Self {
+            fen: game.fen(),
+            start_fen: game.start_fen(),
+            moves: game.uci_history(),
+        }
+    }
+}
+
+impl From<&str> for SearchPosition {
+    /// A position without a known history.
+    fn from(fen: &str) -> Self {
+        Self {
+            fen: fen.to_string(),
+            start_fen: fen.to_string(),
+            moves: Vec::new(),
+        }
+    }
+}
+
+impl From<&String> for SearchPosition {
+    fn from(fen: &String) -> Self {
+        Self::from(fen.as_str())
+    }
+}
 
 /// What the engine is asked to do with the target position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +111,7 @@ pub struct AnalysisSession {
     /// Whether analysis is switched on by the user.
     enabled: bool,
     /// FEN of the position the user is looking at.
-    target: Option<String>,
+    target: Option<SearchPosition>,
     /// What to do with `target`: analyse it, or search it for a move.
     goal: SearchGoal,
     /// Current search phase.
@@ -73,9 +120,8 @@ pub struct AnalysisSession {
     search_is_move: bool,
     /// Move found by the last move search that ran to its `bestmove`.
     pending_move: Option<String>,
-    /// Score of the last evaluation that ran to its `bestmove`. The outer
-    /// `Option` says whether one finished; the inner one whether it had a score.
-    pending_evaluation: Option<Option<Score>>,
+    /// Statistics of the last evaluation that ran to its `bestmove`.
+    pending_evaluation: Option<EngineStats>,
     /// FEN of the position the [pending evaluation](Self::pending_evaluation)
     /// was searched on. An evaluation is only handed out while it still matches
     /// the current target, so a draw offer can never act on a score that
@@ -85,6 +131,12 @@ pub struct AnalysisSession {
     search_is_evaluation: bool,
     /// Statistics of the current search.
     stats: EngineStats,
+    /// Statistics of its further lines, from the second one on.
+    more: BTreeMap<u32, EngineStats>,
+    /// How many lines an analysis shows.
+    lines: u32,
+    /// The `MultiPV` value the engine works with.
+    multipv: u32,
     /// FEN of the position the [statistics](Self::stats) belong to. Set when a
     /// search starts; it stays behind while the target changes, so a stale
     /// search cannot be mistaken for one on the displayed position.
@@ -98,6 +150,10 @@ pub struct AnalysisSession {
     settings: BTreeMap<String, String>,
     /// `true` once the engine has answered `uci`.
     uciok_seen: bool,
+    /// A new game was announced and the engine has not said yet that it is
+    /// ready for it. Clearing a large hash table can take seconds, which must
+    /// not come out of its thinking time.
+    preparing: bool,
 }
 
 impl Default for AnalysisSession {
@@ -131,11 +187,15 @@ impl AnalysisSession {
             pending_evaluation_fen: None,
             search_is_evaluation: false,
             stats: EngineStats::default(),
+            more: BTreeMap::new(),
+            lines: 1,
+            multipv: 1,
             searched_fen: None,
             pending: Vec::new(),
             options: Vec::new(),
             settings: BTreeMap::new(),
             uciok_seen: false,
+            preparing: false,
         }
     }
 
@@ -146,12 +206,30 @@ impl AnalysisSession {
 
     /// A new game starts (`ucinewgame`). While a search runs, it is stopped
     /// first and `ucinewgame` goes out after its `bestmove`, because the UCI
-    /// protocol does not allow `ucinewgame` during a search.
+    /// protocol does not allow `ucinewgame` during a search. The next search
+    /// waits until the engine has answered the `isready` that follows.
     pub fn new_game(&mut self) -> Vec<EngineCommand> {
         if self.offline {
             return Vec::new();
         }
-        self.when_idle(EngineCommand::NewGame)
+        let mut commands = self.when_idle(EngineCommand::NewGame);
+        if self.ready {
+            // Otherwise the handshake has an `isready` of its own.
+            self.preparing = true;
+            commands.extend(self.when_idle(EngineCommand::IsReady));
+        }
+        commands
+    }
+
+    /// Whether the engine is still getting ready for a new game.
+    pub fn is_preparing(&self) -> bool {
+        self.preparing
+    }
+
+    /// Do not wait any longer for the engine to be ready.
+    pub fn stop_preparing(&mut self) -> Vec<EngineCommand> {
+        self.preparing = false;
+        self.restart_if_possible()
     }
 
     /// Set a UCI option. The value is kept, so it is sent again when the engine
@@ -216,13 +294,18 @@ impl AnalysisSession {
         }
     }
 
-    /// Point the engine at a position (FEN) with a goal. Repeating both is a no-op.
+    /// Point the engine at a position with a goal. Repeating both is a no-op.
     /// Changing either stops a running search; its result is then discarded.
-    pub fn set_target(&mut self, fen: &str, goal: SearchGoal) -> Vec<EngineCommand> {
-        if self.target.as_deref() == Some(fen) && self.goal == goal {
+    pub fn set_target(
+        &mut self,
+        position: impl Into<SearchPosition>,
+        goal: SearchGoal,
+    ) -> Vec<EngineCommand> {
+        let position = position.into();
+        if self.target.as_ref() == Some(&position) && self.goal == goal {
             return Vec::new();
         }
-        if self.target.as_deref() != Some(fen) {
+        if self.target_fen() != Some(position.fen.as_str()) {
             self.pending_move = None;
             // A finished evaluation belongs to the old position. Drop it with
             // the position change so it cannot be mistaken for a score of the
@@ -230,9 +313,14 @@ impl AnalysisSession {
             self.pending_evaluation = None;
             self.pending_evaluation_fen = None;
         }
-        self.target = Some(fen.to_string());
+        self.target = Some(position);
         self.goal = goal;
         self.restart_if_possible()
+    }
+
+    /// FEN of the position the engine should search.
+    fn target_fen(&self) -> Option<&str> {
+        self.target.as_ref().map(|position| position.fen.as_str())
     }
 
     /// The move the engine chose for the requested position, once its search
@@ -242,22 +330,47 @@ impl AnalysisSession {
         self.pending_move.take()
     }
 
-    /// The score of the evaluation that finished, once: `Some(None)` when it
-    /// finished without a score, `None` while it runs or when none was asked
-    /// for. A score is discarded when the target has changed since it arrived,
+    /// The result of the evaluation that finished, once. `None` while it runs
+    /// or when none was asked for. It is discarded when the target has changed since it arrived,
     /// so the caller never acts on an evaluation of another position.
-    pub fn take_evaluation(&mut self) -> Option<Option<Score>> {
-        let score = self.pending_evaluation.take()?;
+    pub fn take_evaluation(&mut self) -> Option<EngineStats> {
+        let result = self.pending_evaluation.take()?;
         let searched = self.pending_evaluation_fen.take();
-        if searched.as_deref() != self.target.as_deref() {
+        if searched.as_deref() != self.target_fen() {
             log::debug!(
                 "discarding an evaluation of {:?}: the target is now {:?}",
                 searched,
-                self.target
+                self.target_fen()
             );
             return None;
         }
-        Some(score)
+        Some(result)
+    }
+
+    /// Show this many lines when analysing. Searches for a move or an
+    /// evaluation always use one, which is the fastest.
+    pub fn set_lines(&mut self, lines: u32) -> Vec<EngineCommand> {
+        if self.lines == lines {
+            return Vec::new();
+        }
+        self.lines = lines;
+        if self.goal != SearchGoal::Analyse || self.multipv_option().is_none() {
+            return Vec::new();
+        }
+        self.restart_if_possible()
+    }
+
+    /// The default and the largest value of the engine's `MultiPV` option.
+    fn multipv_option(&self) -> Option<(u32, u32)> {
+        self.options
+            .iter()
+            .find_map(|option| match (option.name.as_str(), &option.kind) {
+                (MULTI_PV, UciOptionKind::Spin { default, max, .. }) => Some((
+                    u32::try_from(*default).unwrap_or(1),
+                    u32::try_from(*max).unwrap_or(1),
+                )),
+                _ => None,
+            })
     }
 
     /// Feed one engine event; returns the commands it triggers.
@@ -269,6 +382,7 @@ impl AnalysisSession {
                 }
                 self.options = options.clone();
                 self.uciok_seen = true;
+                self.multipv = self.multipv_option().map_or(1, |(default, _)| default);
                 // Saved values go out before `isready`, for options the engine declares.
                 let mut commands: Vec<EngineCommand> = self
                     .settings
@@ -283,16 +397,23 @@ impl AnalysisSession {
                 commands
             }
             EngineEvent::ReadyOk => {
-                if self.ready {
-                    return Vec::new();
+                if !self.ready {
+                    self.ready = true;
+                    return self.restart_if_possible();
                 }
-                self.ready = true;
-                self.restart_if_possible()
+                // While a search still runs, this answers a heartbeat: the
+                // `isready` of the new game has not been sent yet.
+                if self.preparing && self.phase == Phase::Idle {
+                    return self.stop_preparing();
+                }
+                Vec::new()
             }
             EngineEvent::Info(update) => {
-                // Only the principal line (MultiPV 1) is shown.
-                if self.phase == Phase::Searching && update.multipv.unwrap_or(1) == 1 {
-                    self.stats.merge(update);
+                if self.phase == Phase::Searching {
+                    match update.multipv {
+                        None | Some(1) => self.stats.merge(update),
+                        Some(line) => self.more.entry(line).or_default().merge(update),
+                    }
                 }
                 Vec::new()
             }
@@ -310,7 +431,7 @@ impl AnalysisSession {
                         self.pending_move = best_move.clone();
                     }
                     if self.search_is_evaluation {
-                        self.pending_evaluation = Some(self.stats.score);
+                        self.pending_evaluation = Some(self.stats.clone());
                         self.pending_evaluation_fen = self.searched_fen.clone();
                     }
                     self.take_pending()
@@ -327,6 +448,7 @@ impl AnalysisSession {
     /// Record that the engine can no longer be reached.
     pub fn mark_offline(&mut self) {
         self.offline = true;
+        self.preparing = false;
         self.phase = Phase::Idle;
         // Nothing queued for a search or a move can be delivered any more.
         self.pending.clear();
@@ -351,6 +473,11 @@ impl AnalysisSession {
     /// Statistics of the current search (empty until the first `info` line).
     pub fn stats(&self) -> &EngineStats {
         &self.stats
+    }
+
+    /// Statistics of the second and further lines of the current search.
+    pub fn more_lines(&self) -> impl Iterator<Item = &EngineStats> {
+        self.more.values()
     }
 
     /// FEN of the position the current statistics belong to. `None` before the
@@ -388,7 +515,7 @@ impl AnalysisSession {
                 Phase::Idle | Phase::AwaitingStop => Vec::new(),
             };
         }
-        if !self.enabled || !self.ready || self.offline || self.target.is_none() {
+        if !self.enabled || !self.ready || self.offline || self.target.is_none() || self.preparing {
             return Vec::new();
         }
         match self.phase {
@@ -404,7 +531,7 @@ impl AnalysisSession {
 
     /// Begin a search on the current target for the current goal, with cleared statistics.
     fn start_search(&mut self) -> Vec<EngineCommand> {
-        let Some(fen) = self.target.clone() else {
+        let Some(position) = self.target.clone() else {
             return Vec::new();
         };
         let go = match &self.goal {
@@ -414,17 +541,33 @@ impl AnalysisSession {
             SearchGoal::Rest => return Vec::new(),
         };
         self.stats = EngineStats::default();
-        self.searched_fen = Some(fen.clone());
+        self.more.clear();
+        self.searched_fen = Some(position.fen);
         self.phase = Phase::Searching;
         self.search_is_move = matches!(self.goal, SearchGoal::Move(_));
         self.search_is_evaluation = matches!(self.goal, SearchGoal::Evaluate(_));
-        vec![
+        let mut commands = Vec::with_capacity(3);
+        if let Some((_, most)) = self.multipv_option() {
+            let lines = match self.goal {
+                SearchGoal::Analyse => self.lines.clamp(1, most.max(1)),
+                _ => 1,
+            };
+            if lines != self.multipv {
+                self.multipv = lines;
+                commands.push(EngineCommand::SetOption {
+                    name: MULTI_PV.to_string(),
+                    value: Some(lines.to_string()),
+                });
+            }
+        }
+        commands.extend([
             EngineCommand::SetPosition {
-                fen: Some(fen),
-                moves: Vec::new(),
+                fen: Some(position.start_fen),
+                moves: position.moves,
             },
             EngineCommand::Go(go),
-        ]
+        ]);
+        commands
     }
 }
 
@@ -435,6 +578,7 @@ impl AnalysisSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Score;
 
     const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     const AFTER_E4: &str = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
@@ -598,17 +742,66 @@ mod tests {
     }
 
     #[test]
-    fn secondary_multipv_lines_are_ignored() {
-        let mut s = ready_session();
+    fn several_lines_are_kept_apart_and_asked_for_only_when_analysing() {
+        let mut s = AnalysisSession::new();
+        s.handshake();
+        s.on_event(&EngineEvent::UciOk {
+            name: "Fake".into(),
+            author: String::new(),
+            options: vec![UciOption {
+                name: MULTI_PV.into(),
+                kind: UciOptionKind::Spin {
+                    default: 1,
+                    min: 1,
+                    max: 3,
+                },
+            }],
+        });
+        s.on_event(&EngineEvent::ReadyOk);
         s.set_enabled(true);
-        s.set_target(START, SearchGoal::Analyse);
-        s.on_event(&EngineEvent::Info(EngineStats {
-            depth: Some(8),
-            multipv: Some(2),
-            score: Some(Score::Cp(-50)),
-            ..EngineStats::default()
-        }));
-        assert_eq!(s.stats().depth, None);
+        let wire = |commands: Vec<EngineCommand>| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| command.to_wire_string().trim().to_string())
+                .collect()
+        };
+        let position = format!("position fen {START}");
+        assert_eq!(
+            wire(s.set_target(START, SearchGoal::Analyse)),
+            [position.as_str(), "go infinite"]
+        );
+        for (line, cp) in [(1, 30), (2, 20), (2, 10)] {
+            s.on_event(&EngineEvent::Info(EngineStats {
+                depth: Some(8),
+                multipv: Some(line),
+                score: Some(Score::Cp(cp)),
+                ..EngineStats::default()
+            }));
+        }
+        assert_eq!(s.stats().score, Some(Score::Cp(30)));
+        let more: Vec<_> = s.more_lines().map(|line| line.score).collect();
+        assert_eq!(more, [Some(Score::Cp(10))]);
+
+        // Another number of lines starts the search again; an engine that has
+        // fewer gives what it can.
+        assert_eq!(wire(s.set_lines(5)), ["stop"]);
+        assert_eq!(
+            wire(s.on_event(&bestmove("e2e4"))),
+            [
+                "setoption name MultiPV value 3",
+                position.as_str(),
+                "go infinite"
+            ]
+        );
+        assert_eq!(s.more_lines().count(), 0);
+        // A move is searched with one line.
+        let go = SearchGoal::Move(GoControl::MoveTime(100));
+        assert_eq!(wire(s.set_target(START, go)), ["stop"]);
+        assert_eq!(
+            wire(s.on_event(&bestmove("e2e4")))[0],
+            "setoption name MultiPV value 1"
+        );
+        assert!(s.set_lines(2).is_empty(), "a move search is not disturbed");
     }
 
     #[test]
@@ -652,8 +845,13 @@ mod tests {
         });
         assert_eq!(
             after_stop,
+            vec![EngineCommand::NewGame, EngineCommand::IsReady],
+            "the search waits until the engine is ready for the new game"
+        );
+        assert!(s.is_preparing());
+        assert_eq!(
+            s.on_event(&EngineEvent::ReadyOk),
             vec![
-                EngineCommand::NewGame,
                 EngineCommand::SetPosition {
                     fen: Some(AFTER_E4.into()),
                     moves: Vec::new(),
@@ -673,7 +871,20 @@ mod tests {
     #[test]
     fn new_game_while_idle_is_sent_immediately() {
         let mut s = ready_session();
-        assert_eq!(s.new_game(), vec![EngineCommand::NewGame]);
+        assert_eq!(
+            s.new_game(),
+            vec![EngineCommand::NewGame, EngineCommand::IsReady]
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_answer_does_not_count_as_ready_for_the_new_game() {
+        let mut s = ready_session();
+        s.set_enabled(true);
+        s.set_target(START, SearchGoal::Analyse);
+        s.new_game();
+        assert!(s.on_event(&EngineEvent::ReadyOk).is_empty());
+        assert!(s.is_preparing(), "`ucinewgame` has not even been sent");
     }
 
     fn spin(name: &str) -> UciOption {
@@ -814,7 +1025,7 @@ mod tests {
         s.set_target(START, SearchGoal::Evaluate(GoControl::MoveTime(500)));
         s.on_event(&depth_info(6, 20));
         s.on_event(&bestmove("e2e4"));
-        assert_eq!(s.take_evaluation(), Some(Some(Score::Cp(20))));
+        assert_eq!(s.take_evaluation().unwrap().score, Some(Score::Cp(20)));
         assert_eq!(s.take_engine_move(), None, "an evaluation plays no move");
         assert_eq!(s.take_evaluation(), None, "an evaluation is taken once");
     }
@@ -839,7 +1050,7 @@ mod tests {
         s.set_target(AFTER_E4, SearchGoal::Evaluate(GoControl::MoveTime(500)));
         s.on_event(&depth_info(7, -15));
         s.on_event(&bestmove("e7e5"));
-        assert_eq!(s.take_evaluation(), Some(Some(Score::Cp(-15))));
+        assert_eq!(s.take_evaluation().unwrap().score, Some(Score::Cp(-15)));
     }
 
     #[test]
@@ -1001,5 +1212,21 @@ mod tests {
             None,
             "the stopped search gives no move"
         );
+    }
+
+    #[test]
+    fn the_engine_gets_the_moves_that_led_to_the_position() {
+        let mut game = GameState::new();
+        for uci in ["g1f3", "g8f6", "f3g1", "f6g8"] {
+            game.apply_uci(uci).unwrap();
+        }
+        let mut s = ready_session();
+        s.set_enabled(true);
+        let commands = s.set_target(&game, SearchGoal::Analyse);
+        assert_eq!(
+            commands[0].to_wire_string(),
+            format!("position fen {START} moves g1f3 g8f6 f3g1 f6g8")
+        );
+        assert_eq!(s.searched_fen(), Some(game.fen().as_str()));
     }
 }

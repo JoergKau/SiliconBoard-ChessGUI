@@ -1,5 +1,72 @@
 # SiliconBoard — Release Notes
 
+## v2.0.0
+
+**Variations, comments and marks.** The move list shows the whole game with
+its variations. Playing another move at an earlier position starts a
+variation. A right click on a move marks it (`!`, `?`, `±`, …), makes its
+variation the main line, or deletes it, and deletions can be undone. The
+comment field belongs to the move on the board. Saved PGN files keep all of
+it. A game with unsaved changes is set aside when another one is loaded:
+_Game → Back to the unsaved game_.
+
+**Up to five lines per engine.** The **−** and **+** buttons on the
+evaluation panel set how many lines the engines show. A click on a line adds
+it to the game.
+
+**Game analysis.** _Engine → Analyse game…_ evaluates every position, marks
+inaccuracies, mistakes and blunders, adds the better line if you like, and
+shows the evaluation as a curve. A click on the curve goes to that move. The
+evaluations are saved in the PGN.
+
+**Opening explorer.** _Database → Opening explorer_ shows what was played in
+the position on the board: every move with its number of games, results,
+average rating and last year. It uses the player, rating, date and other
+filters of the database window.
+
+**Your own games in the database.** _Database → Save game…_ puts the game on
+the board into the open database, as a new game or in place of the one it was
+loaded from. _Game → Game details…_ edits players, event, date, result and
+other tags. The browser can delete single games, and a new database can start
+empty.
+
+**More filters.** ECO code or range, number of moves, annotator and material
+(`KRP-KR`). Games without an ECO code get one from their moves.
+
+**Smaller databases, faster import.** Databases have a new format. In a test
+with 960,000 plain games (735 MB of PGN) the file shrank from 678 MB to
+249 MB and the import took 5 seconds instead of 49. Games with a comment on
+every move import faster as well, but their database stays about as large as
+before.
+
+**Position search without an index.** The Position filter now works in every
+database. The position index, its option on the New Database screen and the
+**Rebuild** and **Remove position index** actions are gone.
+
+**Older databases are converted** when they are opened for the first time.
+SiliconBoard 1.4.2 and older cannot open them afterwards. Keep a copy if you
+still need the old version.
+
+**Tournaments**
+
+- Engines with the same name are scored separately.
+- Both games of a pair with reversed colours start from the same opening.
+- The dialog proposes a new PGN file when the last one already has games.
+- The clocks wait until the engines are ready for a new game.
+- The hash and other engine options return to their old values afterwards.
+- The `TimeControl` tag is written in seconds (`240+1`), as the PGN standard
+  asks.
+
+**Databases**
+
+- A running import can no longer be hidden by closing the database or opening
+  another one.
+- The number of games is right after games were removed.
+- The year filter no longer shows undated games.
+- A result of `*` is no longer replaced by a result found in a comment.
+- Scid games that cannot be read are counted as skipped.
+- Exporting large selections to PGN is much faster.
+
 ## v1.4.2
 
 **One book at a time.** In the tournament window, choosing a **Book file**

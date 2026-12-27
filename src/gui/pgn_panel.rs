@@ -1,137 +1,377 @@
-//! Move list along the bottom: two columns per move (`1. e4 e5`), the current
-//! half-move highlighted, click any move to jump to it, plus start / previous /
-//! next / latest buttons.
+//! Move list along the bottom: the game with its variations, marks and
+//! comments, the current move highlighted, and buttons to step through it.
 //!
-//! The panel navigates the [`GameState`] cursor directly. Clicking a move
-//! moves the cursor; the board follows on the next frame.
+//! Above the moves are the marks and the comment of the current move. A right
+//! click on any move offers the same and more. The panel only reports what the
+//! user asked for as a [`MoveListAction`]; the app changes the game.
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Align, Galley, RichText, Ui, WidgetText};
+use eframe::egui::{self, Align, Color32, Galley, RichText, Ui, WidgetText};
+use shakmaty::Position;
 
-use crate::chess::game_state::MoveLine;
+use crate::chess::annotation;
+use crate::chess::game_tree::{NodeId, TreeItem};
 use crate::chess::pgn::{PgnCollection, PgnResult};
 use crate::chess::GameState;
 use crate::gui::{figurines, theme};
 
-/// Draw the move list. `follow` scrolls the current move into view; the app
-/// sets it on the frame the cursor moved. `lines` is the cached move list for
-/// the current history revision; `galleys[ply]` is its cached SAN layout.
-/// `figurines` draws `♘f3` instead of `Nf3` when the View setting is on.
-/// `result` is the PGN result token, shown after the last move when known.
-pub fn show(
-    ui: &mut Ui,
-    game: &mut GameState,
-    lines: &[MoveLine],
-    galleys: &[Option<Arc<Galley>>],
-    follow: bool,
-    figurines: bool,
-    result: Option<&str>,
-) {
-    ui.horizontal(|ui| {
-        if ui.button("|<").on_hover_text("Start of game").clicked() {
-            game.goto_start();
-        }
-        if ui.button("<").on_hover_text("Previous move (←)").clicked() {
-            game.undo();
-        }
-        if ui.button(">").on_hover_text("Next move (→)").clicked() {
-            game.redo();
-        }
-        if ui
-            .button(">|")
-            .on_hover_text("Latest position (End)")
-            .clicked()
-        {
-            game.goto_end();
-        }
-        let browsing = game.cur_ply() != game.total_plies();
-        if browsing {
-            ui.label(
-                RichText::new("browsing history — board is read-only").color(theme::ALERT_YELLOW),
-            );
-        }
-    });
+/// What the user asked for in the move list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveListAction {
+    /// Show the first position.
+    First,
+    /// Step back.
+    Previous,
+    /// Step forward.
+    Next,
+    /// Show the end of the line.
+    Last,
+    /// Show the position after this move.
+    Show(NodeId),
+    /// Switch a mark on or off.
+    ToggleNag(NodeId, u8),
+    /// Change the comment after a move, or before the first one.
+    SetComment(Option<NodeId>, String),
+    /// Remove the comment in front of a variation.
+    ClearBefore(NodeId),
+    /// Move the variation around this move one place up.
+    Promote(NodeId),
+    /// Make the line of this move the game itself.
+    MakeMain(NodeId),
+    /// Delete this move and what follows it.
+    Delete(NodeId),
+    /// Delete the variation this move is in.
+    DeleteVariation(NodeId),
+    /// Take back the last deletion or game analysis.
+    Undo,
+}
 
-    let current = game.cur_ply();
-    let mut target: Option<usize> = None;
+/// What the move list has to know besides the game.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MoveListOptions<'a> {
+    /// Whether the game may be changed.
+    pub editable: bool,
+    /// Whether a running game waits because an earlier move is shown.
+    pub browsing: bool,
+    /// What can be taken back, such as `delete`.
+    pub undo: Option<&'a str>,
+    /// Draw `♘f3` instead of `Nf3`.
+    pub figurines: bool,
+    /// The result, shown after the last move.
+    pub result: Option<&'a str>,
+}
 
-    // Comments read from a PGN, grouped by the half-move they follow (0 = a
-    // note before the first move). They are drawn inline in the move flow, in
-    // green, so an annotated game reads as one paragraph like the moves do.
-    let mut comments_by_ply: std::collections::BTreeMap<usize, Vec<&str>> =
-        std::collections::BTreeMap::new();
-    for comment in game.comments() {
-        comments_by_ply
-            .entry(comment.ply)
-            .or_default()
-            .push(comment.text.as_str());
-    }
+/// What the move list keeps between frames.
+#[derive(Default)]
+pub struct MoveList {
+    /// The game text with its layouts, and what it was made from: the game,
+    /// its revision and the figurine setting.
+    drawn: Option<((u64, u64, bool), Vec<Drawn>)>,
+    /// The comment being edited, with the game and move it belongs to.
+    comment: String,
+    comment_of: Option<(u64, Option<NodeId>)>,
+    /// The game and move shown last, to scroll when they change.
+    shown: Option<(u64, Option<NodeId>)>,
+}
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            ui.horizontal_wrapped(|ui| {
-                for text in comments_by_ply.get(&0).into_iter().flatten() {
-                    ui.label(RichText::new(*text).color(theme::PGN_COMMENT));
+/// A piece of the game text, ready to be drawn.
+enum Drawn {
+    /// A move number.
+    Number(String),
+    /// A move with its marks.
+    Move {
+        node: NodeId,
+        text: Arc<Galley>,
+        /// Commands of other programs in its comments, for the tooltip.
+        hover: String,
+    },
+    /// A comment.
+    Comment(String),
+    /// A variation begins.
+    Open(usize),
+    /// A variation ends.
+    Close(usize),
+}
+
+impl MoveList {
+    /// Draw the move list and return what the user asked for.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        game: &GameState,
+        options: MoveListOptions,
+    ) -> Option<MoveListAction> {
+        let mut action = None;
+        let current = game.current_node();
+        ui.horizontal(|ui| {
+            for (text, hover, step) in [
+                ("|<", "Start of game", MoveListAction::First),
+                ("<", "Previous move (←)", MoveListAction::Previous),
+                (">", "Next move (→)", MoveListAction::Next),
+                (">|", "Latest position (End)", MoveListAction::Last),
+            ] {
+                if ui.button(text).on_hover_text(hover).clicked() {
+                    action = Some(step);
                 }
-                for line in lines {
-                    // A line that starts with Black's move is numbered `N...`.
-                    let number = if line.white.is_some() {
-                        format!("{}.", line.number)
-                    } else {
-                        format!("{}...", line.number)
-                    };
-                    ui.label(RichText::new(number).color(theme::MUTED).monospace());
-                    let moves = [
-                        (&line.white, theme::WHITE_MOVE),
-                        (&line.black, theme::BLACK_MOVE),
-                    ];
-                    for (entry, color) in moves {
-                        let Some(entry) = entry else { continue };
-                        let response = match galleys.get(entry.ply).and_then(|g| g.as_ref()) {
-                            Some(galley) => ui.selectable_label(
-                                current == entry.ply,
-                                WidgetText::Galley(Arc::clone(galley)),
-                            ),
-                            None => ui.selectable_label(
-                                current == entry.ply,
-                                figurines::san_job(ui, &entry.san, color, figurines),
-                            ),
-                        };
-                        if response.clicked() {
-                            target = Some(entry.ply);
-                        }
-                        if follow && current == entry.ply {
-                            response.scroll_to_me(Some(Align::Center));
-                        }
-                        for text in comments_by_ply.get(&entry.ply).into_iter().flatten() {
-                            ui.label(RichText::new(*text).color(theme::PGN_COMMENT));
+            }
+            if options.browsing {
+                ui.label(
+                    RichText::new("browsing history — board is read-only")
+                        .color(theme::ALERT_YELLOW),
+                );
+            }
+            if options.editable {
+                self.editor(ui, game, options, &mut action);
+            }
+        });
+
+        let key = (game.id(), game.revision(), options.figurines);
+        if self.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
+            self.drawn = Some((key, layout(ui, game, options.figurines)));
+        }
+        let follow = self.shown != Some((game.id(), current));
+        self.shown = Some((game.id(), current));
+        let drawn = self.drawn.as_ref().map_or(&[][..], |(_, drawn)| drawn);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for item in drawn {
+                        match item {
+                            Drawn::Number(number) => {
+                                ui.label(RichText::new(number).color(theme::MUTED).monospace());
+                            }
+                            Drawn::Comment(text) => {
+                                ui.label(RichText::new(text).color(theme::PGN_COMMENT));
+                            }
+                            Drawn::Open(depth) => {
+                                // Variations of the game itself get lines of
+                                // their own; deeper ones stay in the text.
+                                if *depth == 1 {
+                                    ui.end_row();
+                                    ui.add_space(16.0);
+                                }
+                                ui.label(RichText::new("(").color(theme::MUTED));
+                            }
+                            Drawn::Close(depth) => {
+                                ui.label(RichText::new(")").color(theme::MUTED));
+                                if *depth == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                            Drawn::Move { node, text, hover } => {
+                                let shown = current == Some(*node);
+                                let mut response = ui
+                                    .selectable_label(shown, WidgetText::Galley(Arc::clone(text)));
+                                if !hover.is_empty() {
+                                    response = response.on_hover_text(hover);
+                                }
+                                if response.clicked() {
+                                    action = Some(MoveListAction::Show(*node));
+                                }
+                                if follow && shown {
+                                    response.scroll_to_me(Some(Align::Center));
+                                }
+                                if options.editable {
+                                    response.context_menu(|ui| {
+                                        edit_menu(ui, game, *node, &mut action);
+                                    });
+                                }
+                            }
                         }
                     }
-                    ui.add_space(10.0);
-                }
-                if let Some(result) = result {
+                    if let Some(result) = options.result {
+                        ui.label(
+                            RichText::new(result)
+                                .color(theme::NEON_CYAN)
+                                .monospace()
+                                .strong(),
+                        );
+                    }
+                });
+                if drawn.is_empty() {
                     ui.label(
-                        RichText::new(result)
-                            .color(theme::NEON_CYAN)
-                            .monospace()
-                            .strong(),
+                        RichText::new("No moves yet — play one on the board.").color(theme::MUTED),
                     );
                 }
             });
-            if lines.is_empty() {
-                ui.label(
-                    RichText::new("No moves yet — play one on the board.").color(theme::MUTED),
-                );
-            }
-        });
-    drop(comments_by_ply);
-
-    if let Some(ply) = target {
-        game.goto_ply(ply);
+        action
     }
+
+    /// The marks and the comment of the current move.
+    fn editor(
+        &mut self,
+        ui: &mut Ui,
+        game: &GameState,
+        options: MoveListOptions,
+        action: &mut Option<MoveListAction>,
+    ) {
+        let current = game.current_node();
+        ui.separator();
+        for (glyph, nag) in annotation::MOVE_MARKS {
+            let set = current.is_some_and(|node| game.tree().node(node).nags.contains(&nag));
+            let button = ui.add_enabled(
+                current.is_some(),
+                egui::Button::selectable(set, RichText::new(glyph).color(mark_color(nag))),
+            );
+            if let (true, Some(node)) = (button.clicked(), current) {
+                *action = Some(MoveListAction::ToggleNag(node, nag));
+            }
+        }
+        ui.add_enabled_ui(current.is_some(), |ui| {
+            ui.menu_button("Edit", |ui| {
+                if let Some(node) = current {
+                    edit_menu(ui, game, node, action);
+                }
+            })
+            .response
+            .on_hover_text("Marks, variations and deleting; also a right click on a move");
+        });
+        if let Some(what) = options.undo {
+            if ui.button(format!("Undo {what}")).clicked() {
+                *action = Some(MoveListAction::Undo);
+            }
+        }
+
+        // The text being typed stays as it is until another move is shown or
+        // the comment changes elsewhere.
+        let text = annotation::text_of(game.tree().comments(current));
+        let typed: Vec<&str> = self.comment.split_whitespace().collect();
+        if self.comment_of != Some((game.id(), current)) || typed.join(" ") != text {
+            self.comment = text;
+            self.comment_of = Some((game.id(), current));
+        }
+        let hint = match current {
+            Some(_) => "comment on this move",
+            None => "comment before the first move",
+        };
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.comment)
+                .hint_text(hint)
+                .text_color(theme::PGN_COMMENT)
+                .desired_width(f32::INFINITY),
+        );
+        if field.changed() {
+            *action = Some(MoveListAction::SetComment(current, self.comment.clone()));
+        }
+    }
+}
+
+/// The entries that change a move and its line.
+fn edit_menu(ui: &mut Ui, game: &GameState, node: NodeId, action: &mut Option<MoveListAction>) {
+    let tree = game.tree();
+    let nags = &tree.node(node).nags;
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        for (glyph, nag) in annotation::MOVE_MARKS {
+            let text = RichText::new(glyph).color(mark_color(nag));
+            if ui.selectable_label(nags.contains(&nag), text).clicked() {
+                chosen = Some(MoveListAction::ToggleNag(node, nag));
+            }
+        }
+    });
+    ui.menu_button("Position", |ui| {
+        for (glyph, nag, meaning) in annotation::POSITION_MARKS {
+            let text = format!("{glyph}  {meaning}");
+            if ui.selectable_label(nags.contains(&nag), text).clicked() {
+                chosen = Some(MoveListAction::ToggleNag(node, nag));
+            }
+        }
+    });
+    if !tree.node(node).before.is_empty() && ui.button("Delete comment in front").clicked() {
+        chosen = Some(MoveListAction::ClearBefore(node));
+    }
+    ui.separator();
+    let in_variation = !tree.is_main(node);
+    for (label, step) in [
+        ("Move variation up", MoveListAction::Promote(node)),
+        ("Make this the main line", MoveListAction::MakeMain(node)),
+        ("Delete variation", MoveListAction::DeleteVariation(node)),
+    ] {
+        if ui
+            .add_enabled(in_variation, egui::Button::new(label))
+            .on_disabled_hover_text("Only for a move in a variation.")
+            .clicked()
+        {
+            chosen = Some(step);
+        }
+    }
+    if ui.button("Delete from this move on").clicked() {
+        chosen = Some(MoveListAction::Delete(node));
+    }
+    if chosen.is_some() {
+        *action = chosen;
+        ui.close();
+    }
+}
+
+/// The colour of a move mark: the worse the move, the redder.
+fn mark_color(nag: u8) -> Color32 {
+    match nag {
+        1 | 3 => theme::NEON_GREEN,
+        2 => theme::MISTAKE_ORANGE,
+        4 => theme::DANGER_RED,
+        6 => theme::ALERT_YELLOW,
+        _ => theme::NEON_CYAN,
+    }
+}
+
+/// Lay out the game text.
+fn layout(ui: &Ui, game: &GameState, figurines: bool) -> Vec<Drawn> {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mut drawn = Vec::new();
+    for item in game.items() {
+        match item {
+            TreeItem::Open { depth } => drawn.push(Drawn::Open(depth)),
+            TreeItem::Close { depth } => drawn.push(Drawn::Close(depth)),
+            TreeItem::Comment { text, .. } => {
+                let text = annotation::split_commands(&text).0;
+                if !text.is_empty() {
+                    drawn.push(Drawn::Comment(text));
+                }
+            }
+            TreeItem::Move {
+                node: id,
+                number,
+                depth,
+            } => {
+                let node = game.tree().node(id);
+                let white_moved = node.ply.after.turn() == shakmaty::Color::Black;
+                // PGN repeats the number after every comment, but one without
+                // text is not shown.
+                if white_moved || !matches!(drawn.last(), Some(Drawn::Move { .. })) {
+                    drawn.extend(number.map(Drawn::Number));
+                }
+                let color = match (white_moved, depth) {
+                    (true, 0) => theme::WHITE_MOVE,
+                    (false, 0) => theme::BLACK_MOVE,
+                    (true, _) => theme::WHITE_VARIATION,
+                    (false, _) => theme::BLACK_VARIATION,
+                };
+                let san = node.ply.san.to_string();
+                let mut job = figurines::san_job(ui, &san, color, figurines);
+                for nag in &node.nags {
+                    let space = if *nag <= 6 { 0.0 } else { 4.0 };
+                    let format = egui::TextFormat::simple(body.clone(), mark_color(*nag));
+                    job.append(&annotation::nag_text(*nag), space, format);
+                }
+                let commands: Vec<&str> = node
+                    .comments
+                    .iter()
+                    .flat_map(|comment| annotation::split_commands(comment).1)
+                    .collect();
+                drawn.push(Drawn::Move {
+                    node: id,
+                    text: ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)),
+                    hover: commands.join(" "),
+                });
+            }
+        }
+    }
+    drawn
 }
 
 /// What the PGN games list asked for this frame.
@@ -360,43 +600,8 @@ static LAST_LIST_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 mod tests {
     use super::*;
 
-    #[test]
-    fn clicking_a_move_in_the_list_moves_the_cursor_to_it() {
-        let mut game = GameState::new();
-        game.play_squares(
-            shakmaty::Square::from_ascii(b"e2").unwrap(),
-            shakmaty::Square::from_ascii(b"e4").unwrap(),
-            None,
-        )
-        .unwrap();
-        game.play_squares(
-            shakmaty::Square::from_ascii(b"e7").unwrap(),
-            shakmaty::Square::from_ascii(b"e5").unwrap(),
-            None,
-        )
-        .unwrap();
-        let white = game.pgn_lines()[0].white.clone().unwrap();
-        game.goto_ply(white.ply);
-        assert_eq!(game.cur_ply(), 1);
-        assert_eq!(
-            game.last_move().map(|(from, _)| from.to_string()),
-            Some("e2".into())
-        );
-    }
-
-    #[test]
-    fn the_move_list_draws_the_result_token() {
-        let mut game = GameState::new();
-        for (from, to) in [("e2", "e4"), ("e7", "e5")] {
-            game.play_squares(
-                shakmaty::Square::from_ascii(from.as_bytes()).unwrap(),
-                shakmaty::Square::from_ascii(to.as_bytes()).unwrap(),
-                None,
-            )
-            .unwrap();
-        }
-        let lines = game.pgn_lines();
-        let galleys = vec![None; game.total_plies() + 1];
+    /// Draw the move list of `game` once.
+    fn draw(list: &mut MoveList, game: &GameState, options: MoveListOptions) {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -406,9 +611,50 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            show(ui, &mut game, &lines, &galleys, false, false, Some("1-0"));
+            assert_eq!(list.show(ui, game, options), None);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn an_annotated_game_is_laid_out_and_kept_until_it_changes() {
+        let text = "{Start} 1. e4 $1 {[%eval 0.3] good} (1. d4 d5 (1... Nf6)) 1... e5 $18 1-0";
+        let mut game = crate::chess::pgn::parse_pgn(text).unwrap();
+        let mut list = MoveList::default();
+        let options = MoveListOptions {
+            editable: true,
+            result: Some("1-0"),
+            ..MoveListOptions::default()
+        };
+        draw(&mut list, &game, options);
+        let (key, drawn) = list.drawn.as_ref().unwrap();
+        assert_eq!(*key, (game.id(), game.revision(), false));
+        let hover = drawn.iter().find_map(|item| match item {
+            Drawn::Move { hover, .. } => Some(hover.as_str()),
+            _ => None,
+        });
+        assert_eq!(hover, Some("[%eval 0.3]"));
+        let comments: Vec<&str> = drawn
+            .iter()
+            .filter_map(|item| match item {
+                Drawn::Comment(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comments, ["Start", "good"], "commands are not shown");
+        assert_eq!(list.comment, "", "e5 has no comment");
+
+        // The field follows the board.
+        game.goto_ply(1);
+        draw(&mut list, &game, options);
+        assert_eq!(list.comment, "good");
+        game.goto_start();
+        draw(&mut list, &game, options);
+        assert_eq!(list.comment, "Start");
+        // Text being typed is not tidied up under the cursor.
+        list.comment = "Start  ".to_string();
+        draw(&mut list, &game, options);
+        assert_eq!(list.comment, "Start  ");
     }
 
     #[test]
@@ -478,5 +724,24 @@ mod tests {
             "a narrow list must keep the table at its minimum width for the \
              horizontal scrollbar, got {width}"
         );
+    }
+
+    #[test]
+    fn a_black_move_has_a_number_only_after_something_visible() {
+        let text = "1. e4 {[%eval 0.3]} e5 2. Nf3 {!} Nc6 (2... d6) 3. Bb5 *";
+        let game = crate::chess::pgn::parse_pgn(text).unwrap();
+        let ctx = egui::Context::default();
+        let mut numbers = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            numbers = layout(ui, &game, false)
+                .into_iter()
+                .filter_map(|drawn| match drawn {
+                    Drawn::Number(number) => Some(number),
+                    _ => None,
+                })
+                .collect();
+        });
+        output.textures_delta.clear();
+        assert_eq!(numbers, ["1.", "2.", "2...", "2...", "3."]);
     }
 }

@@ -78,6 +78,14 @@ pub struct Settings {
     /// Show the analysis best-move arrows on the board (View → Analysis
     /// arrows). On by default.
     pub analysis_arrows: bool,
+    /// How many lines each engine shows when analysing.
+    pub analysis_lines: u32,
+    /// The time per position of the last game analysis, in milliseconds.
+    pub game_analysis_ms: u64,
+    /// Whether it added the better lines.
+    pub game_analysis_lines: bool,
+    /// Whether the opening explorer is shown while a database is open.
+    pub opening_explorer: bool,
     /// The last tournament configuration, so the dialog opens where the user
     /// left it.
     pub tournament: Option<TournamentConfig>,
@@ -131,6 +139,10 @@ impl Default for Settings {
             figurines_move_list: true,
             figurines_eval: false,
             analysis_arrows: true,
+            analysis_lines: 1,
+            game_analysis_ms: 1_000,
+            game_analysis_lines: true,
+            opening_explorer: false,
             tournament: None,
         }
     }

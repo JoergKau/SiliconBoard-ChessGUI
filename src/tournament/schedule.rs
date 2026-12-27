@@ -15,6 +15,9 @@
 //! Multi-engine formats always play each encounter in both colours; the
 //! `reverse_colors` switch only affects a two-engine match, where it is the
 //! only thing that decides the colour of the next game.
+//!
+//! Two games that only differ in the colours start from the same opening, so
+//! that a one-sided position helps both engines once.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,7 +121,8 @@ pub fn schedule_games_with_seed(
 ) -> Vec<ScheduledGame> {
     let mut rng = XorShift::with_seed(seed);
     let mut permutation: Vec<usize> = (0..opening_count).collect();
-    let mut shuffled = false;
+    // How often the whole book has been used up, for the current order.
+    let mut shuffled_for: Option<u32> = None;
     let total = total_games(config);
     let mut games = Vec::with_capacity(total as usize);
     for index in 0..total {
@@ -126,15 +130,16 @@ pub fn schedule_games_with_seed(
         let opening = if opening_count == 0 {
             None
         } else {
-            let position = index as usize % opening_count;
+            let opening = opening_number(config, index);
+            let position = opening as usize % opening_count;
             let random = config
                 .opening_book
                 .as_ref()
                 .is_some_and(|book| book.order == BookOrder::Random);
             if random {
-                if !shuffled || position == 0 {
+                if shuffled_for != Some(opening / opening_count as u32) {
                     shuffle(&mut permutation, &mut rng);
-                    shuffled = true;
+                    shuffled_for = Some(opening / opening_count as u32);
                 }
                 Some(permutation[position])
             } else {
@@ -149,6 +154,17 @@ pub fn schedule_games_with_seed(
         });
     }
     games
+}
+
+/// The opening of game `index` (zero-based), counted from 0. The second game
+/// of a pair with reversed colours has the same number as the first.
+pub fn opening_number(config: &TournamentConfig, index: u32) -> u32 {
+    let pairs = config.format != TournamentFormat::Match || config.reverse_colors;
+    if pairs {
+        index / 2
+    } else {
+        index
+    }
 }
 
 /// The engine indices that play White and Black in game `index` (zero-based).
@@ -304,13 +320,39 @@ mod tests {
         });
         let games = schedule_games_with_seed(&config, 3, 7);
         let openings: Vec<Option<usize>> = games.iter().map(|game| game.opening).collect();
+        assert_eq!(openings, vec![Some(0), Some(0), Some(1), Some(1), Some(2)]);
+
+        config.reverse_colors = false;
+        let games = schedule_games_with_seed(&config, 3, 7);
+        let openings: Vec<Option<usize>> = games.iter().map(|game| game.opening).collect();
         assert_eq!(openings, vec![Some(0), Some(1), Some(2), Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn every_opening_is_played_with_both_colours() {
+        for format in TournamentFormat::ALL {
+            let mut config = config(format);
+            config.games = 8;
+            config.games_per_encounter = 4;
+            config.opening_book = Some(super::super::OpeningBookConfig {
+                path: "book.epd".into(),
+                order: BookOrder::Random,
+            });
+            for pair in schedule_games_with_seed(&config, 5, 3).chunks(2) {
+                assert_eq!(pair[0].opening, pair[1].opening, "{format:?}");
+                assert_eq!(
+                    (pair[0].white, pair[0].black),
+                    (pair[1].black, pair[1].white),
+                    "{format:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn random_book_order_uses_a_shuffled_permutation() {
         let mut config = config(TournamentFormat::Match);
-        config.games = 6;
+        config.games = 12;
         config.opening_book = Some(super::super::OpeningBookConfig {
             path: "book.epd".into(),
             order: BookOrder::Random,
@@ -318,6 +360,7 @@ mod tests {
         let games = schedule_games_with_seed(&config, 6, 42);
         let openings: Vec<usize> = games
             .iter()
+            .step_by(2)
             .map(|game| game.opening.expect("book position"))
             .collect();
         let mut sorted = openings.clone();
@@ -328,6 +371,7 @@ mod tests {
             openings,
             again
                 .iter()
+                .step_by(2)
                 .map(|game| game.opening.expect("book position"))
                 .collect::<Vec<_>>(),
             "the seed makes the order repeatable"

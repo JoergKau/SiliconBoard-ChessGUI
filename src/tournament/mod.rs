@@ -28,8 +28,8 @@ use crate::engine::protocol::Score;
 mod schedule;
 
 pub use schedule::{
-    schedule_games, total_games, ScheduledGame, TournamentFormat, DEFAULT_GAMES_PER_ENCOUNTER,
-    DEFAULT_ROUNDS,
+    opening_number, schedule_games, total_games, ScheduledGame, TournamentFormat,
+    DEFAULT_GAMES_PER_ENCOUNTER, DEFAULT_ROUNDS,
 };
 
 /// Default number of games in a new match (the screenshot's value).
@@ -360,7 +360,7 @@ impl TournamentConfig {
         options
     }
 
-    /// The PGN tag value for the clock, in minutes+seconds form.
+    /// The PGN `TimeControl` tag of the games.
     pub fn time_control_tag(&self) -> String {
         time_control_tag(&self.time_control)
     }
@@ -399,9 +399,86 @@ pub fn resolve_pgn_path(path: &Path) -> PathBuf {
     }
 }
 
-/// A `TimeControl` as the PGN tag and the dialog show it: `4+1` for four
-/// minutes and one second, or `90` for sudden death.
+/// A free file name for the games of the next match: `path` itself, or the
+/// same name with the next number when there are games in it already. A match
+/// replaces its file, so the last one would be lost otherwise.
+pub fn free_pgn_path(path: &Path) -> PathBuf {
+    let taken = |path: &Path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
+    if !taken(path) {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    // `match-2` is followed by `match-3`, not by `match-2-2`.
+    let (name, number) = stem
+        .rsplit_once('-')
+        .and_then(|(name, number)| Some((name, number.parse::<u32>().ok()?)))
+        .filter(|(name, number)| !name.is_empty() && *number < 1_000)
+        .unwrap_or((&stem, 1));
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    (number + 1..)
+        .map(|number| path.with_file_name(format!("{name}-{number}.{extension}")))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Names that tell the engines apart, for the standings and the PGN.
+///
+/// Two versions of an engine often give the same name. Such engines get their
+/// file name added, or a number when that is the same as well.
+pub fn distinct_names(engines: &[(String, PathBuf)]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(engines.len());
+    for (name, path) in engines {
+        let same: Vec<&PathBuf> = engines
+            .iter()
+            .filter(|(other, _)| other == name)
+            .map(|(_, path)| path)
+            .collect();
+        let file = path.file_stem().unwrap_or_default().to_string_lossy();
+        let files_differ = same
+            .iter()
+            .filter(|other| other.file_stem().unwrap_or_default().to_string_lossy() == file)
+            .count()
+            == 1;
+        let base = if same.len() > 1 && files_differ && *file != *name {
+            format!("{name} ({file})")
+        } else {
+            name.clone()
+        };
+        let mut distinct = base.clone();
+        let mut number = 2;
+        while names.contains(&distinct) {
+            distinct = format!("{base} ({number})");
+            number += 1;
+        }
+        names.push(distinct);
+    }
+    names
+}
+
+/// A `TimeControl` as the PGN standard writes it, in seconds: `240+1` for four
+/// minutes and one second per move, `90` for sudden death and `1/5` for five
+/// seconds per move.
 pub fn time_control_tag(control: &TimeControl) -> String {
+    let base = seconds_text(control.base_ms);
+    match control.mode {
+        TimeMode::FischerIncrement => format!("{base}+{}", seconds_text(control.increment_ms)),
+        TimeMode::SuddenDeath => base,
+        TimeMode::FixedPerMove => format!("1/{base}"),
+    }
+}
+
+/// Milliseconds as seconds, with decimals only when they are needed.
+fn seconds_text(ms: u64) -> String {
+    if ms.is_multiple_of(1_000) {
+        (ms / 1_000).to_string()
+    } else {
+        format!("{}", ms as f64 / 1_000.0)
+    }
+}
+
+/// A `TimeControl` as the dialog shows it: `4+1` for four minutes and one
+/// second per move, or `90` seconds for the other modes.
+pub fn time_control_label(control: &TimeControl) -> String {
     match control.mode {
         TimeMode::FischerIncrement => {
             let minutes = control.base_ms / 60_000;
@@ -1491,16 +1568,58 @@ mod tests {
     }
 
     #[test]
-    fn time_control_tag_uses_minutes_and_seconds() {
+    fn the_time_control_tag_is_in_seconds_and_the_label_in_minutes() {
+        for (control, tag, label) in [
+            (TimeControl::fischer(240_000, 1_000), "240+1", "4+1"),
+            (TimeControl::fischer(90_000, 2_000), "90+2", "1:30+2"),
+            (TimeControl::fischer(10_000, 100), "10+0.1", "0:10+0"),
+            (TimeControl::sudden_death(60_000), "60", "60"),
+            (TimeControl::fixed_per_move(5_000), "1/5", "5"),
+        ] {
+            assert_eq!(time_control_tag(&control), tag);
+            assert_eq!(time_control_label(&control), label);
+        }
+    }
+
+    #[test]
+    fn engines_with_the_same_name_can_be_told_apart() {
+        let names = |engines: &[(&str, &str)]| {
+            let engines: Vec<(String, PathBuf)> = engines
+                .iter()
+                .map(|(name, path)| (name.to_string(), PathBuf::from(path)))
+                .collect();
+            distinct_names(&engines)
+        };
         assert_eq!(
-            time_control_tag(&TimeControl::fischer(240_000, 1_000)),
-            "4+1"
+            names(&[("SF 17", "/a/sf"), ("Lc0", "/a/lc0")]),
+            ["SF 17", "Lc0"]
         );
         assert_eq!(
-            time_control_tag(&TimeControl::fischer(90_000, 2_000)),
-            "1:30+2"
+            names(&[("SF", "/a/old"), ("SF", "/a/new"), ("Lc0", "/a/lc0")]),
+            ["SF (old)", "SF (new)", "Lc0"]
         );
-        assert_eq!(time_control_tag(&TimeControl::sudden_death(60_000)), "60");
+        assert_eq!(
+            names(&[("SF", "/a/sf"), ("SF", "/b/sf"), ("SF", "/b/sf")]),
+            ["SF", "SF (2)", "SF (3)"]
+        );
+    }
+
+    #[test]
+    fn a_file_with_games_is_not_proposed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("engine-match.pgn");
+        assert_eq!(free_pgn_path(&first), first);
+        std::fs::write(&first, "").unwrap();
+        assert_eq!(free_pgn_path(&first), first, "there is nothing to lose");
+        std::fs::write(&first, "1. e4 *").unwrap();
+        let second = dir.path().join("engine-match-2.pgn");
+        assert_eq!(free_pgn_path(&first), second);
+        std::fs::write(&second, "1. d4 *").unwrap();
+        assert_eq!(free_pgn_path(&first), dir.path().join("engine-match-3.pgn"));
+        assert_eq!(
+            free_pgn_path(&second),
+            dir.path().join("engine-match-3.pgn")
+        );
     }
 
     #[test]

@@ -7,7 +7,10 @@ move list along the bottom — with a clean dark theme.
 ## Play and analyse
 
 - Live analysis with **two UCI engines side by side** — evaluation, depth,
-  nodes, speed and the principal variation in standard notation.
+  nodes, speed and up to five lines each in standard notation. A click on a
+  line adds it to the game.
+- **Game analysis**: an engine evaluates every position, marks inaccuracies,
+  mistakes and blunders, adds the better lines and draws the evaluation curve.
 - **Play** against an engine as White or Black, or watch **engine vs
   engine**, with configurable time controls, increments and live clocks.
 - **Play from a position**: paste a FEN and choose _Game → Start from
@@ -29,7 +32,9 @@ move list along the bottom — with a clean dark theme.
 - Open, save, and copy PGN and FEN.
 - **Multi-game PGN browser**: a scrollable games list (White, Black, result,
   event, date) docked next to the analysis; click a game to load it.
-- Mainline PGN comments are shown inline in the move list.
+- **Variations, comments and marks** are read, shown, edited and saved.
+  Playing another move at an earlier position starts a variation.
+- **Game details**: edit players, event, date, result and other tags.
 - Opens with a classic World Championship game selected.
 - Player names from a loaded PGN are shown on the board's player bars.
 
@@ -55,17 +60,21 @@ move list along the bottom — with a clean dark theme.
 
 ## Chess databases
 
-- **Create a database** from a PGN file, or open an existing `.sbd` file.
+- **Create a database**, empty or from a PGN file, or open an existing `.sbd`
+  file.
   Scid `.si4`/`.si5` collections can be converted on import.
-- **Browse and filter** by player, rating, event, result, year and position;
+- **Opening explorer** beside the board: the moves played in the position,
+  with their number of games, results and average rating.
+- **Save your own games**, change stored games and delete single ones.
+- **Browse and filter** by player, rating, event, result, year, ECO code,
+  number of moves, annotator, material and position;
   sort any column and scroll through the games. Double-click a game to load it
   on the board.
 - **Housekeeping:** remove duplicates or empty games, add more PGN files,
-  rebuild or remove the optional position index, compact the file and export
-  the filtered selection back to PGN.
-- Games are stored deflate-compressed, so comments, variations, NAGs and
-  unknown tags survive without making the database much larger than the source
-  PGN.
+  and export the filtered selection back to PGN.
+- A database of plain games is about a third of the size of its PGN, and the
+  import uses several processor cores. Comments, variations, NAGs and unknown
+  tags survive.
 
 ## Look and feel
 
@@ -79,5 +88,4 @@ move list along the bottom — with a clean dark theme.
 
 ## Not (yet) included
 
-- Variation trees and PGN variations; multi-PV engine lines;
-  in-GUI tablebase probing (the engines do the probing).
+- In-GUI tablebase probing (the engines do the probing).

@@ -53,6 +53,7 @@ use shakmaty::{Board, File, Move, Piece, Rank, Square};
 
 use crate::assets::{Assets, PieceId, PieceTextures};
 use crate::chess::game_state::target_square;
+use crate::chess::game_state::PositionId;
 use crate::chess::{GameState, PieceColor, PieceKind};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,10 +257,8 @@ pub struct BoardView {
 /// Legal moves for one selected square at one recorded position.
 #[derive(Debug, PartialEq, Eq)]
 struct LegalCache {
-    /// `GameState::cur_ply` of the position the moves were generated for.
-    ply: usize,
-    /// `GameState::revision` of the history at that point.
-    revision: u64,
+    /// The position the moves were generated for.
+    position: PositionId,
     /// The selected source square.
     from: Square,
     /// Legal moves from `from`.
@@ -271,13 +270,13 @@ impl BoardView {
     /// selected square changes. The board repaints every frame, so this saves a
     /// full legal-move generation while a piece is selected.
     fn legal_moves(&mut self, game: &GameState, from: Square) -> &[Move] {
-        let fresh = self.legal.as_ref().is_some_and(|cache| {
-            cache.ply == game.cur_ply() && cache.revision == game.revision() && cache.from == from
-        });
+        let fresh = self
+            .legal
+            .as_ref()
+            .is_some_and(|cache| cache.position == game.position_id() && cache.from == from);
         if !fresh {
             self.legal = Some(LegalCache {
-                ply: game.cur_ply(),
-                revision: game.revision(),
+                position: game.position_id(),
                 from,
                 moves: game.legal_moves_from(from),
             });
@@ -351,7 +350,8 @@ pub enum SetupBoardAction {
 
 /// Draw one [`BoardView`] inside the given `Ui` and return the pending
 /// [`BoardAction`]. `input_allowed` is `false` when a person may not move
-/// now (an engine is on the move); the board is then shown read-only.
+/// now (an engine is on the move, or a running game shows an earlier move);
+/// the board is then shown read-only.
 /// `arrows` are the analysis-mode best-move arrows, painted above the pieces.
 pub fn show(
     ui: &mut Ui,
@@ -379,9 +379,7 @@ pub fn show(
 
     let board = game_state.board();
     let textures = &assets.pieces;
-    // Browsing an earlier ply, or an engine being on the move, makes the board read-only.
-    let interactive = input_allowed && game_state.cur_ply() == game_state.total_plies();
-    if !interactive {
+    if !input_allowed {
         view.clear_selection();
     }
 
@@ -419,7 +417,7 @@ pub fn show(
                 }
             }
 
-            if !interactive {
+            if !input_allowed {
                 continue;
             }
             if let Some(a) = handle_interaction(&response, sq, game_state, view, board, &board_rect)

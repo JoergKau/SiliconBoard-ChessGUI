@@ -19,30 +19,41 @@ use tokio::sync::mpsc;
 use crate::assets::{AssetError, Assets, BoardTexture, BoardTheme, PieceId, PieceSet};
 use std::collections::BTreeMap;
 
+use crate::chess::annotation;
 use crate::chess::clock::{Clock, TimeControl};
-use crate::chess::game_state::{Ending, MoveLine};
+use crate::chess::game_state::Ending;
+use crate::chess::game_tree::NodeId;
 use crate::chess::opening_book::BookPicker;
 use crate::chess::openings::{OpeningError, OpeningNames};
 use crate::chess::pgn::{self, PgnCollection, PgnError, PgnImport};
 use crate::chess::players::{accepts_draw, GameMode, Seat};
 use crate::chess::{BookError, GameState, PieceColor, PolyglotBook};
-use crate::database::{self, DatabaseInfo, DbStats, ImportOptions, JobProgress};
-use crate::engine::protocol::GoControl;
-use crate::engine::{
-    AnalysisStatus, EngineError, EngineHost, EngineProcess, EngineWake, SearchGoal,
+use crate::database::{
+    self, DatabaseInfo, DbGame, DbStats, Explored, GameFilter, ImportOptions, JobProgress,
+    PositionTarget,
 };
+use crate::engine::protocol::{EngineStats, GoControl};
+use crate::engine::{
+    AnalysisStatus, EngineError, EngineHost, EngineProcess, EngineView, EngineWake, SearchGoal,
+    SearchPosition, MAX_LINES, MULTI_PV,
+};
+use crate::game_analysis::{AnalysisOptions, Curve, GameAnalysis};
+use crate::gui::analysis_ui::{self, AnalysisDialog, AnalysisDialogOutcome, CurveAction};
 use crate::gui::board_view::{self, BoardAction, BoardView, SetupBoardAction};
 use crate::gui::database_ui::{DatabaseUi, DbAction, DbScreen, RunningJob};
-use crate::gui::eval_panel::{self, EvalCard, EvalSummary};
+use crate::gui::eval_panel::{self, CardLine, EvalCard, EvalSummary};
+use crate::gui::explorer::{self, Explorer, ExplorerAction};
+use crate::gui::game_details::{self, DetailsOutcome, GameDetails};
 use crate::gui::menu_bar::{self, MenuAction, MenuState};
 use crate::gui::options_dialog::{default_value, OptionsAction, OptionsDialog};
+use crate::gui::pgn_panel::{self, MoveListAction, MoveListOptions};
 use crate::gui::setup_board::{self, SetupAction, SetupBoard};
 use crate::gui::tablebases::{self, TablebaseDialog, TablebaseOutcome};
+use crate::gui::theme;
 use crate::gui::time_control::{self, ClockFace, DialogOutcome, PlayerBar, TimeControlDialog};
 use crate::gui::tournament_dialog::{
     self, ProgressAction, TournamentAction, TournamentDialog, TournamentSide,
 };
-use crate::gui::{pgn_panel, theme};
 use crate::settings::{self, Settings, SettingsError};
 use crate::tournament::{
     self, book_kind, find_book_path, game_headers, schedule_games, white_score_label, Adjudication,
@@ -120,9 +131,9 @@ pub enum StatusLevel {
     Error,
 }
 
-/// Cache of one engine's principal variation as SAN.
+/// Cache of one engine line as SAN.
 struct PvCache {
-    /// Displayed position the SAN was computed from.
+    /// The position the line starts from.
     fen: String,
     /// UCI moves the SAN was computed from.
     uci: Vec<String>,
@@ -132,9 +143,6 @@ struct PvCache {
 
 /// The book moves remembered for one position: `(source, FEN, moves)`.
 type BookMemo = ((bool, u64), String, Vec<(Move, u16)>);
-
-/// Cached SAN layouts for the move list, keyed by history revision and figurine setting.
-type PgnGalleyCache = (u64, bool, Vec<Option<Arc<egui::Galley>>>);
 
 /// A one-second summary of frame costs, used by the frame-cost measurement.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -291,11 +299,12 @@ fn engine_wake_for(events: &EventSender) -> EngineWake {
     })
 }
 
-/// Book-picker seed for one tournament game. The same match and game number
-/// always give the same seed, while different games (and different matches)
-/// get unrelated sequences, so repeated openings do not replay one book line.
-fn book_seed(tournament_generation: u64, game_number: u32) -> u64 {
-    tournament_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(game_number)
+/// Book-picker seed for one opening of a tournament. The same match and
+/// opening always give the same seed, so both games of a pair with reversed
+/// colours follow one book line, while different openings (and different
+/// matches) get unrelated sequences.
+fn book_seed(tournament_generation: u64, opening: u32) -> u64 {
+    tournament_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(opening)
 }
 
 /// Whether the 500 ms frame tick is needed for this engine state. Only a
@@ -409,6 +418,13 @@ enum AppEvent {
         id: i64,
         outcome: Result<String, String>,
     },
+    /// The database being opened is from an older build and is converted.
+    DatabaseConverting {
+        /// The request the answer belongs to.
+        request: u64,
+        /// Games converted so far.
+        progress: JobProgress,
+    },
     /// A database job (import, export, cleanup) reported progress.
     DatabaseProgress { progress: JobProgress },
     /// A database job finished; `message` goes to the status line and the
@@ -417,6 +433,17 @@ enum AppEvent {
         message: String,
         error: bool,
         refresh: Option<(DatabaseInfo, DbStats)>,
+    },
+    /// One game was saved or deleted.
+    DatabaseEdited {
+        path: PathBuf,
+        outcome: Result<(DatabaseEdit, DbStats), String>,
+    },
+    /// The opening explorer has an answer; `None` when it was stopped.
+    DatabaseExplored {
+        generation: u64,
+        key: u64,
+        outcome: Option<Result<Explored, String>>,
     },
     /// A database file picker returned.
     DatabaseFilePicked {
@@ -519,6 +546,9 @@ struct TournamentSession {
     /// Identifies this run, so a late book-load result cannot land in a newer
     /// tournament.
     generation: u64,
+    /// The engine options the tournament has replaced: slot, name and the
+    /// value the user had chosen, if any. Put back when it is over.
+    replaced_options: Vec<(usize, String, Option<String>)>,
 }
 
 impl TournamentSession {
@@ -561,6 +591,26 @@ struct PgnInfo {
 }
 
 impl PgnInfo {
+    /// The headers in the tags of a game, when one of them is worth showing.
+    fn from_tags(tags: &[(String, String)]) -> Option<Self> {
+        let tag = |name: &str| {
+            tags.iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        let elo = |name: &str| tag(name).trim().parse().ok();
+        let info = Self {
+            white: tag("White"),
+            black: tag("Black"),
+            white_elo: elo("WhiteElo"),
+            black_elo: elo("BlackElo"),
+            event: tag("Event"),
+            date: tag("Date"),
+        };
+        (!info.is_empty()).then_some(info)
+    }
+
     /// Whether any header of the game is worth showing.
     fn is_empty(&self) -> bool {
         self.white.is_empty()
@@ -600,6 +650,53 @@ impl PgnInfo {
             (Some(event), Some(date)) => Some(format!("{event} · {date}")),
         }
     }
+}
+
+/// A change of the game that can be taken back.
+struct Undo {
+    /// What it was, for the button.
+    what: &'static str,
+    /// The game before it.
+    before: GameState,
+    /// Id and revision of the game right after it. Any later change makes this
+    /// useless.
+    after: (u64, u64),
+}
+
+/// The game on the board with everything that belongs to it.
+struct BoardGame {
+    /// The moves.
+    game: GameState,
+    /// How it ended, when the moves do not show it.
+    ending: Option<Ending>,
+    /// Its tags and text.
+    loaded_pgn: Option<pgn::LoadedPgn>,
+    /// The reason in its `Termination` tag.
+    termination: Option<String>,
+    /// Its place in a database.
+    stored: Option<StoredGame>,
+}
+
+/// Where the game on the board is stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredGame {
+    /// The database file.
+    path: PathBuf,
+    /// The game there.
+    game: DbGame,
+}
+
+/// A change of a single game in the database.
+enum DatabaseEdit {
+    /// A game from the board was saved.
+    Saved {
+        /// Id and revision of the game on the board.
+        game: (u64, u64),
+        /// What is stored now.
+        stored: DbGame,
+    },
+    /// The game with this id was deleted.
+    Deleted(i64),
 }
 
 /// The application state shared by every panel.
@@ -657,6 +754,12 @@ pub struct SiliconBoardApp {
     saved_window_size: Option<settings::WindowSize>,
     /// Whether the game was live on the last frame, to notice it ending.
     game_was_live: bool,
+    /// Engines switched off because the user stepped back in a live game. They
+    /// go on when the board shows the last move again.
+    paused_by_browsing: [bool; ENGINE_SLOTS],
+    /// The tags of the current game and the text it was loaded from. `None`
+    /// for a game played here that was given no tags.
+    loaded_pgn: Option<pgn::LoadedPgn>,
     /// Where `settings` is kept. `None` when there is no home folder.
     settings_file: Option<PathBuf>,
     /// A settings write is in flight.
@@ -699,8 +802,6 @@ pub struct SiliconBoardApp {
     book_moves: Vec<(String, u16)>,
     /// FEN the engines and book were last synchronised to.
     synced_fen: String,
-    /// Cursor position on the previous frame, to drive move-list auto-scroll.
-    last_ply: usize,
     /// Status line shown in the evaluation panel.
     status: String,
     /// Severity of the status line.
@@ -727,12 +828,29 @@ pub struct SiliconBoardApp {
     piece_load_generation: u64,
     /// Whether a piece-texture rasterisation is running off the UI thread.
     piece_load_in_flight: bool,
-    /// Per-slot SAN cache for the engine principal variations.
-    pv_cache: [Option<PvCache>; ENGINE_SLOTS],
-    /// Cached move list plus the history revision it was built from.
-    pgn_cache: Option<(u64, Vec<MoveLine>)>,
-    /// Cached SAN layouts for the move list, keyed by revision and figurine setting.
-    pgn_galleys: Option<PgnGalleyCache>,
+    /// Per-slot SAN cache for the lines of the engines.
+    pv_cache: [Vec<PvCache>; ENGINE_SLOTS],
+    /// The move list and its editor.
+    move_list: pgn_panel::MoveList,
+    /// The game before the last big change, if it can still be taken back.
+    undo: Option<Undo>,
+    /// The running analysis of the game.
+    game_analysis: Option<GameAnalysis>,
+    /// Engine → Analyse game…, while it is open.
+    analysis_dialog: Option<AnalysisDialog>,
+    /// The evaluation curve of the game, with the id and revision it is from.
+    curve: Option<((u64, u64), Option<Curve>)>,
+    /// The id and revision of the game that was last loaded or saved. Anything
+    /// else on the board would be lost when it is replaced.
+    saved_game: (u64, u64),
+    /// The game as it is being written to a file.
+    saving_game: Option<(u64, u64)>,
+    /// Where the game on the board is stored, when it is from a database.
+    stored_game: Option<StoredGame>,
+    /// The dialog with the tags of the game, while it is open.
+    game_details: Option<GameDetails>,
+    /// The unsaved game that was on the board before this one.
+    shelved: Option<Box<BoardGame>>,
     /// Frame-time measurement, when `SILICONBOARD_PERF` is set.
     frame_timer: Option<FrameTimer>,
     /// When this frame's `logic` began, so `ui` can report the frame cost.
@@ -765,6 +883,8 @@ pub struct SiliconBoardApp {
     tournament_finished_popup: bool,
     /// The database windows (new, overview, browser) and their state.
     database: DatabaseUi,
+    /// The opening explorer.
+    explorer: Explorer,
     /// Sequence number for database page requests, so a slow query cannot
     /// replace a newer one.
     database_request: u64,
@@ -861,6 +981,8 @@ impl SiliconBoardApp {
             settings: Settings::default(),
             saved_window_size: None,
             game_was_live: false,
+            paused_by_browsing: [false; ENGINE_SLOTS],
+            loaded_pgn: None,
             settings_file: None,
             settings_saving: false,
             settings_save_pending: false,
@@ -878,7 +1000,6 @@ impl SiliconBoardApp {
             opening_name: None,
             book_moves: Vec::new(),
             synced_fen: String::new(),
-            last_ply: 0,
             status: "Welcome — click or drag a piece to make a move.".to_string(),
             status_level: StatusLevel::Info,
             engine_status: std::array::from_fn(|_| None),
@@ -890,9 +1011,18 @@ impl SiliconBoardApp {
             piece_raster_px: 0,
             piece_load_generation: 0,
             piece_load_in_flight: false,
-            pv_cache: std::array::from_fn(|_| None),
-            pgn_cache: None,
-            pgn_galleys: None,
+            pv_cache: std::array::from_fn(|_| Vec::new()),
+            move_list: pgn_panel::MoveList::default(),
+            undo: None,
+            game_analysis: None,
+            analysis_dialog: None,
+            curve: None,
+            saved_game: (0, 0),
+            saving_game: None,
+            stored_game: None,
+            game_details: None,
+            explorer: Explorer::default(),
+            shelved: None,
             frame_timer: std::env::var_os("SILICONBOARD_PERF")
                 .map(|_| FrameTimer::new_at(Instant::now())),
             frame_started: None,
@@ -972,14 +1102,28 @@ impl SiliconBoardApp {
         self.play_engine_moves();
         self.adjudicate_engine_vs_engine();
         self.finish_draw_offer();
+        self.step_game_analysis();
         self.play_book_reply(ctx);
         // A game that ends (or is replaced) switches its engines off, so each
         // card's button reads Start again and the engine rests.
         let live = self.live_play();
         if self.game_was_live && !live {
+            let browsing = self.game_started && !self.shows_last_move();
             for &slot in self.mode.engine_slots() {
+                self.paused_by_browsing[slot] = browsing && self.analysis_on[slot];
                 self.set_engine_analysis(slot, false);
             }
+        }
+        if live {
+            // The clock runs again from here, so the engines must as well.
+            for slot in 0..ENGINE_SLOTS {
+                if std::mem::take(&mut self.paused_by_browsing[slot]) {
+                    self.set_engine_analysis(slot, true);
+                }
+            }
+            // The game now belongs to the players at the board, not to the file.
+            self.loaded_pgn = None;
+            self.stored_game = None;
         }
         self.game_was_live = live;
         self.sync_clock(ctx);
@@ -987,6 +1131,7 @@ impl SiliconBoardApp {
         self.report_exited_engines();
         self.tournament_tick(ctx);
         self.sync_position(false);
+        self.explore_position();
         self.handle_navigation_keys(ctx);
     }
 
@@ -1052,6 +1197,13 @@ impl SiliconBoardApp {
                 continue;
             };
             if self.clock_flagged().is_some() {
+                continue;
+            }
+            if !self.shows_last_move() {
+                // The user stepped back while the move was on its way. Played
+                // here it would replace the rest of the game; the engine
+                // searches again when the last move is shown.
+                log::debug!("dropping {uci}: the board shows an earlier move");
                 continue;
             }
             match self.game.apply_uci(&uci) {
@@ -1211,6 +1363,9 @@ impl SiliconBoardApp {
                                     &self.settings,
                                 ),
                             ));
+                            if let Some(host) = self.engines[slot].as_mut() {
+                                host.set_lines(self.settings.analysis_lines);
+                            }
                             self.engine_auto_restart[slot] = true;
                             self.engine_status[slot] = None;
                             self.engine_started[slot] = Some(Instant::now());
@@ -1339,7 +1494,10 @@ impl SiliconBoardApp {
                                 self.pgn_browser_selected = 0;
                                 self.pgn_browser_list_open = false;
                                 match collection.load_game(0) {
-                                    Ok(import) => self.load_pgn_game(&name, import, None),
+                                    Ok(import) => {
+                                        let text = collection.games[0].text.clone();
+                                        self.load_pgn_game(&name, &text, import, None);
+                                    }
                                     Err(err) => {
                                         self.set_status(StatusLevel::Error, err.to_string())
                                     }
@@ -1436,10 +1594,15 @@ impl SiliconBoardApp {
                 }
                 AppEvent::FileSaved { what, outcome } => match outcome {
                     None => self.set_status(StatusLevel::Info, format!("{} save cancelled.", what)),
-                    Some(Ok(path)) => self.set_status(
-                        StatusLevel::Info,
-                        format!("Saved {} to {}", what, path.display()),
-                    ),
+                    Some(Ok(path)) => {
+                        if let ("PGN", Some(game)) = (what, self.saving_game.take()) {
+                            self.saved_game = game;
+                        }
+                        self.set_status(
+                            StatusLevel::Info,
+                            format!("Saved {} to {}", what, path.display()),
+                        );
+                    }
                     Some(Err(err)) => {
                         log::error!("saving {} failed: {}", what, err);
                         self.set_status(
@@ -1525,6 +1688,7 @@ impl SiliconBoardApp {
                     // The spinner has done its job; the overview or the error
                     // message replaces it.
                     self.database.opening = None;
+                    self.database.converting = None;
                     match outcome {
                         Ok((info, stats)) => {
                             self.database.show_loaded(info.clone(), stats);
@@ -1587,6 +1751,11 @@ impl SiliconBoardApp {
                         self.set_status(StatusLevel::Error, err);
                     }
                 },
+                AppEvent::DatabaseConverting { request, progress } => {
+                    if request == self.database_request {
+                        self.database.converting = Some(progress);
+                    }
+                }
                 AppEvent::DatabaseProgress { progress } => {
                     if let Some(job) = self.database.job.as_mut() {
                         job.progress = progress;
@@ -1598,6 +1767,7 @@ impl SiliconBoardApp {
                     refresh,
                 } => {
                     self.database.job = None;
+                    self.explorer.reset();
                     self.database.message = Some((error, message.clone()));
                     self.set_status(
                         if error {
@@ -1620,6 +1790,14 @@ impl SiliconBoardApp {
                         );
                     }
                 }
+                AppEvent::DatabaseEdited { path, outcome } => {
+                    self.handle_database_edit(path, outcome);
+                }
+                AppEvent::DatabaseExplored {
+                    generation,
+                    key,
+                    outcome,
+                } => self.explorer.finish(generation, key, outcome),
                 AppEvent::DatabaseFilePicked { purpose, outcome } => {
                     self.handle_database_file_picked(purpose, outcome);
                 }
@@ -1638,9 +1816,9 @@ impl SiliconBoardApp {
             return;
         }
         for slot in 0..ENGINE_SLOTS {
-            let goal = self.goal_for(slot);
+            let (position, goal) = self.engine_task(slot);
             if let Some(host) = self.engines[slot].as_mut() {
-                host.set_position(&fen, goal);
+                host.set_position(position, goal);
             }
         }
         self.book_moves = match &self.book {
@@ -1667,8 +1845,35 @@ impl SiliconBoardApp {
             .map(str::to_string)
     }
 
-    /// ← / → step through the game; Home / End jump to the ends.
+    /// Whether the board shows the last move played, not an earlier one.
+    fn shows_last_move(&self) -> bool {
+        self.game.cur_ply() == self.game.total_plies()
+    }
+
+    /// A tournament game is played on the main board, and stepping back would
+    /// stop its clock and engines. The board therefore stays at the last move
+    /// until the game is over.
+    fn hold_tournament_board(&mut self) {
+        let playing = self
+            .tournament
+            .as_ref()
+            .is_some_and(TournamentSession::is_playing);
+        if playing && !self.shows_last_move() {
+            self.game.goto_end();
+            self.set_status(
+                StatusLevel::Info,
+                "The board follows the tournament game; earlier moves can be shown when it is over."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// ← / → step through the game; Home / End jump to the ends. The keys
+    /// belong to a text field while one is being edited.
     fn handle_navigation_keys(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() {
+            return;
+        }
         let (left, right, home, end) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowLeft),
@@ -1691,10 +1896,293 @@ impl SiliconBoardApp {
         }
         if left || right || home || end {
             self.view.clear_selection();
+            self.hold_tournament_board();
+        }
+    }
+
+    // ── The game on the board ──────────────────────────────────────────────
+
+    /// Whether the game on the board has moves or notes that are saved nowhere.
+    fn game_is_unsaved(&self) -> bool {
+        let (id, revision) = self.saved_game;
+        let blank = self.game.tree().next(None).is_none() && self.game.tree().intro().is_empty();
+        !blank && (id != self.game.id() || revision < self.game.revision())
+    }
+
+    /// Put another game on the board, without tags or result. An unsaved game
+    /// is set aside, so that a wrong click does not cost any work.
+    fn replace_game(&mut self, game: GameState) {
+        let unsaved = self.game_is_unsaved();
+        self.saved_game = (game.id(), game.revision());
+        let before = BoardGame {
+            game: std::mem::replace(&mut self.game, game),
+            ending: self.ending.take(),
+            loaded_pgn: self.loaded_pgn.take(),
+            termination: self.pgn_termination.take(),
+            stored: self.stored_game.take(),
+        };
+        self.game_details = None;
+        self.pgn_info = None;
+        self.undo = None;
+        if unsaved {
+            self.shelved = Some(Box::new(before));
+        }
+    }
+
+    /// Game → Back to the unsaved game: change places with the game that was
+    /// set aside.
+    fn restore_shelved_game(&mut self) {
+        let Some(shelved) = self.shelved.take() else {
+            return;
+        };
+        let BoardGame {
+            game,
+            ending,
+            loaded_pgn,
+            termination,
+            stored,
+        } = *shelved;
+        self.replace_game(game);
+        self.saved_game = (0, 0);
+        self.ending = ending;
+        self.pgn_info = loaded_pgn
+            .as_ref()
+            .and_then(|loaded| PgnInfo::from_tags(loaded.tags()));
+        self.loaded_pgn = loaded_pgn;
+        self.pgn_termination = termination;
+        self.stored_game = stored;
+        self.game_started = false;
+        self.reset_clock();
+        self.view.clear_selection();
+        self.set_status(StatusLevel::Info, "The unsaved game is back.".to_string());
+    }
+
+    /// Whether moves and notes may be changed: a running game may not.
+    fn game_is_editable(&self) -> bool {
+        self.mode == GameMode::Analysis
+            && self.setup.is_none()
+            && !self
+                .tournament
+                .as_ref()
+                .is_some_and(TournamentSession::active)
+    }
+
+    /// Do what the user asked for in the move list.
+    fn perform_move_list_action(&mut self, action: MoveListAction) {
+        let steps = matches!(
+            action,
+            MoveListAction::First
+                | MoveListAction::Previous
+                | MoveListAction::Next
+                | MoveListAction::Last
+                | MoveListAction::Show(_)
+        );
+        if !steps && !self.game_is_editable() {
+            return;
+        }
+        match action {
+            MoveListAction::First => self.game.goto_start(),
+            MoveListAction::Previous => {
+                self.game.undo();
+            }
+            MoveListAction::Next => {
+                self.game.redo();
+            }
+            MoveListAction::Last => self.game.goto_end(),
+            MoveListAction::Show(node) => self.game.goto_node(Some(node)),
+            MoveListAction::ToggleNag(node, nag) => self.game.toggle_nag(node, nag),
+            MoveListAction::SetComment(node, text) => self
+                .game
+                .annotate(|tree| annotation::set_text(tree.comments_mut(node), &text)),
+            MoveListAction::ClearBefore(node) => {
+                self.game
+                    .annotate(|tree| tree.node_mut(node).before.clear());
+            }
+            MoveListAction::Promote(node) => {
+                self.game.promote(node, false);
+            }
+            MoveListAction::MakeMain(node) => {
+                self.game.promote(node, true);
+            }
+            MoveListAction::Delete(node) => self.delete_moves(node),
+            MoveListAction::DeleteVariation(node) => {
+                if let Some(start) = self.game.tree().variation_start(node) {
+                    self.delete_moves(start);
+                }
+            }
+            MoveListAction::Undo => {
+                if self.undo_label().is_some() {
+                    if let Some(undo) = self.undo.take() {
+                        self.game.restore(undo.before);
+                    }
+                }
+            }
+        }
+        self.view.clear_selection();
+        self.hold_tournament_board();
+    }
+
+    /// Delete a move and what follows it, and keep the game as it was before.
+    fn delete_moves(&mut self, node: NodeId) {
+        let before = self.game.clone();
+        let count = self.game.delete_from(node);
+        self.offer_undo("delete", before);
+        self.set_status(
+            StatusLevel::Info,
+            format!("Deleted {count} move(s). “Undo delete” brings them back."),
+        );
+    }
+
+    /// Keep `before`, so that the change made to it can be taken back.
+    fn offer_undo(&mut self, what: &'static str, before: GameState) {
+        self.undo = Some(Undo {
+            what,
+            before,
+            after: (self.game.id(), self.game.revision()),
+        });
+    }
+
+    /// What can be taken back now.
+    fn undo_label(&self) -> Option<&'static str> {
+        self.undo
+            .as_ref()
+            .filter(|undo| undo.after == (self.game.id(), self.game.revision()))
+            .map(|undo| undo.what)
+    }
+
+    /// Add a line of an engine card to the game, from the position on the
+    /// board.
+    fn add_engine_line(&mut self, slot: usize, line: usize) {
+        let Some(view) = self.engines[slot].as_ref().map(EngineHost::view) else {
+            return;
+        };
+        let moves = match line {
+            0 => Some(&view.stats.pv),
+            _ => view.more.get(line - 1).map(|stats| &stats.pv),
+        };
+        let Some(moves) = moves.filter(|_| self.game_is_editable()) else {
+            return;
+        };
+        if view.searched_fen.as_deref() != Some(self.game.fen().as_str()) {
+            self.set_status(
+                StatusLevel::Warning,
+                "This line belongs to another position.".to_string(),
+            );
+            return;
+        }
+        let before = self.game.clone();
+        let at = self.game.current_node();
+        if self.game.add_line(at, moves).is_some() {
+            self.offer_undo("add line", before);
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Added the line of engine {} to the game.",
+                    slot_letter(slot)
+                ),
+            );
+        }
+    }
+
+    // ── Analysis of the whole game ─────────────────────────────────────────
+
+    /// Start to analyse the game with `options`.
+    fn start_game_analysis(&mut self, options: AnalysisOptions) {
+        self.settings.game_analysis_ms = options.move_ms;
+        self.settings.game_analysis_lines = options.add_lines;
+        self.save_settings();
+        let slot = options.slot;
+        if !self.game_is_editable() || !self.engine_live(slot) {
+            self.set_status(
+                StatusLevel::Warning,
+                "The game can be analysed in analysis mode, with a loaded engine.".to_string(),
+            );
+            return;
+        }
+        self.game_analysis = GameAnalysis::new(&self.game, options, self.analysis_on[slot]);
+        if self.game_analysis.is_some() {
+            self.set_engine_analysis(slot, true);
+            self.set_status(StatusLevel::Info, "Analysing the game…".to_string());
+        }
+    }
+
+    /// Take the engine's answer for one position of the game analysis and go
+    /// on with the next one. The analysis ends when the game or the engine is
+    /// not available any more.
+    fn step_game_analysis(&mut self) {
+        let Some(slot) = self.game_analysis.as_ref().map(GameAnalysis::slot) else {
+            return;
+        };
+        let fits = self
+            .game_analysis
+            .as_ref()
+            .is_some_and(|run| run.fits(&self.game));
+        let engine = self.engine_live(slot);
+        let returning = self.restarting[slot].is_some() || self.engine_loading[slot];
+        let problem = if !fits || !self.game_is_editable() {
+            Some("the game has changed")
+        } else if !engine && !returning {
+            Some("the engine stopped")
+        } else if engine && !self.analysis_on[slot] {
+            Some("the engine was switched off")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.end_game_analysis(&format!("Game analysis stopped: {problem}."));
+            return;
+        }
+        let Some(result) = self.engines[slot]
+            .as_mut()
+            .and_then(EngineHost::take_evaluation)
+        else {
+            return;
+        };
+        let Some(run) = self.game_analysis.as_mut() else {
+            return;
+        };
+        if run.record(&mut self.game, &result) {
+            self.end_game_analysis("Game analysis finished.");
+        } else {
+            self.set_engine_analysis(slot, true);
+        }
+    }
+
+    /// End the game analysis. What it has found so far stays in the game.
+    fn end_game_analysis(&mut self, message: &str) {
+        let Some(run) = self.game_analysis.take() else {
+            return;
+        };
+        let (slot, was_on) = (run.slot(), run.was_on());
+        let before = run.into_before();
+        if before.id() == self.game.id() && before.revision() != self.game.revision() {
+            self.offer_undo("analysis", before);
+        }
+        let on = was_on && self.analysis_on[slot];
+        self.set_engine_analysis(slot, on);
+        self.set_status(StatusLevel::Info, message.to_string());
+    }
+
+    /// What an engine should search: its position in a game analysis, or the
+    /// position on the board.
+    fn engine_task(&self, slot: usize) -> (SearchPosition, SearchGoal) {
+        match self.game_analysis.as_ref().filter(|run| run.slot() == slot) {
+            Some(run) => (run.position(&self.game), run.goal()),
+            None => (SearchPosition::from(&self.game), self.goal_for(slot)),
         }
     }
 
     // ── Actions ────────────────────────────────────────────────────────────
+
+    /// The game on the board as PGN. A game read from a file keeps what that
+    /// file said about it.
+    fn game_pgn(&self) -> String {
+        let ending = self.current_ending();
+        self.loaded_pgn
+            .as_ref()
+            .and_then(|loaded| loaded.render(&self.game, ending))
+            .unwrap_or_else(|| pgn::to_pgn(&self.game, ending))
+    }
 
     /// Perform a menu or FEN-bar action.
     fn perform(&mut self, action: MenuAction, ctx: &egui::Context) {
@@ -1726,10 +2214,7 @@ impl SiliconBoardApp {
                 // A fresh game is not part of the loaded PGN: the games list
                 // closes.
                 self.clear_pgn_browser();
-                self.game = GameState::new();
-                self.ending = None;
-                self.pgn_termination = None;
-                self.pgn_info = None;
+                self.replace_game(GameState::new());
                 self.game_started = false;
                 self.reset_clock();
                 self.view.clear_selection();
@@ -1738,6 +2223,7 @@ impl SiliconBoardApp {
                 }
                 self.set_status(StatusLevel::Info, "New game.".to_string());
             }
+            MenuAction::RestoreGame => self.restore_shelved_game(),
             MenuAction::OpenSetupBoard => self.open_setup_board(),
             MenuAction::StartFromFen => self.start_from_fen(),
             MenuAction::FlipBoard => self.view.flip(),
@@ -1775,11 +2261,12 @@ impl SiliconBoardApp {
                 }
             }
             MenuAction::SavePgn => {
-                let text = pgn::to_pgn(&self.game, self.current_ending());
+                let text = self.game_pgn();
+                self.saving_game = Some((self.game.id(), self.game.revision()));
                 self.save_text("PGN", text, "game.pgn", "PGN", &["pgn"]);
             }
             MenuAction::CopyPgn => {
-                ctx.copy_text(pgn::to_pgn(&self.game, self.current_ending()));
+                ctx.copy_text(self.game_pgn());
                 self.set_status(
                     StatusLevel::Info,
                     "PGN copied to the clipboard.".to_string(),
@@ -1818,10 +2305,7 @@ impl SiliconBoardApp {
             }
             MenuAction::LoadFen => match GameState::from_fen(self.fen_input.trim()) {
                 Ok(game) => {
-                    self.game = game;
-                    self.ending = None;
-                    self.pgn_termination = None;
-                    self.pgn_info = None;
+                    self.replace_game(game);
                     self.game_started = false;
                     self.reset_clock();
                     self.view.clear_selection();
@@ -1829,6 +2313,28 @@ impl SiliconBoardApp {
                 }
                 Err(err) => self.set_status(StatusLevel::Error, format!("Invalid FEN: {}", err)),
             },
+            MenuAction::SetAnalysisLines(lines) => {
+                self.settings.analysis_lines = lines.clamp(1, MAX_LINES);
+                self.save_settings();
+                for host in self.engines.iter_mut().flatten() {
+                    host.set_lines(self.settings.analysis_lines);
+                }
+            }
+            MenuAction::AddEngineLine { slot, line } => self.add_engine_line(slot, line),
+            MenuAction::OpenGameAnalysis => {
+                if self.mode == GameMode::Analysis {
+                    self.analysis_dialog = Some(AnalysisDialog::new(AnalysisOptions {
+                        slot: 0,
+                        move_ms: self.settings.game_analysis_ms,
+                        add_lines: self.settings.game_analysis_lines,
+                    }));
+                } else {
+                    self.set_status(
+                        StatusLevel::Warning,
+                        "Switch to the analysis mode first (Game menu).".to_string(),
+                    );
+                }
+            }
             MenuAction::LoadBook => self.load_book(),
             MenuAction::OpenTablebases => {
                 self.tablebase_dialog = Some(TablebaseDialog::new(
@@ -1842,6 +2348,9 @@ impl SiliconBoardApp {
             MenuAction::ToggleFigurinesEval => self.toggle_figurines(true),
             MenuAction::ToggleAnalysisArrows => self.toggle_analysis_arrows(),
             MenuAction::NewDatabase => {
+                if self.database_busy() {
+                    return;
+                }
                 self.database = DatabaseUi::default();
                 self.database.screen = DbScreen::New;
                 self.database.visible = true;
@@ -1853,7 +2362,16 @@ impl SiliconBoardApp {
                     self.database.screen = DbScreen::Overview;
                 }
             }
-            MenuAction::CloseDatabase => self.database = DatabaseUi::default(),
+            MenuAction::CloseDatabase => {
+                if !self.database_busy() {
+                    self.database = DatabaseUi::default();
+                }
+            }
+            MenuAction::OpenGameDetails => self.open_game_details(),
+            MenuAction::ToggleExplorer => {
+                self.settings.opening_explorer = !self.settings.opening_explorer;
+                self.save_settings();
+            }
             MenuAction::OpenTournament => self.open_tournament_dialog(),
             MenuAction::StopTournament => self.stop_tournament(),
             MenuAction::ShowTournament => {
@@ -2045,7 +2563,13 @@ impl SiliconBoardApp {
             return;
         };
         let view = host.view();
-        let options = host.options().to_vec();
+        // The number of lines is chosen in the evaluation panel.
+        let options: Vec<_> = host
+            .options()
+            .iter()
+            .filter(|option| option.name != MULTI_PV)
+            .cloned()
+            .collect();
         let engine_name = view.name.unwrap_or_else(|| view.binary_name.clone());
         self.options_dialog = Some(OptionsDialog::new(
             slot,
@@ -2085,22 +2609,10 @@ impl SiliconBoardApp {
     }
 
     /// A warning for an option value that wastes the machine: more threads
-    /// than cores over both engines, or a `MultiPV` above 1, which
-    /// makes the engine search lines the card never shows. The value
-    /// is still set; the warning only informs the user.
+    /// than cores over both engines. The value is still set; the warning only
+    /// informs the user.
     fn option_warning(&self, slot: usize, name: &str, value: &str) -> Option<String> {
         match name {
-            "MultiPV" => {
-                let lines: u32 = value.trim().parse().ok()?;
-                (lines > 1).then(|| {
-                    format!(
-                        "Engine {}: MultiPV {} makes it search {} lines; the card shows only line 1, so the search is slower.",
-                        slot_letter(slot),
-                        lines,
-                        lines
-                    )
-                })
-            }
             "Threads" => {
                 let own: usize = value.trim().parse().ok()?;
                 let other = 1 - slot;
@@ -2592,6 +3104,8 @@ impl SiliconBoardApp {
         // default followed the working directory) would otherwise resolve
         // against an arbitrary working directory. Show the absolute path instead.
         config.pgn_path = tournament::resolve_pgn_path(&config.pgn_path);
+        // The last match is in that file; propose a new one for the next.
+        config.pgn_path = tournament::free_pgn_path(&config.pgn_path);
         self.tournament_dialog = Some(TournamentDialog::new(config, choices));
         self.tournament_finished_popup = false;
     }
@@ -2708,6 +3222,7 @@ impl SiliconBoardApp {
             status,
             next_game_due: None,
             generation,
+            replaced_options: Vec::new(),
         });
         self.tournament_window_open = true;
         self.tournament_finished_popup = false;
@@ -2962,8 +3477,8 @@ impl SiliconBoardApp {
             }
             let white_slot = scheduled.white;
             let black_slot = scheduled.black;
-            let white_name = self.engine_name(white_slot);
-            let black_name = self.engine_name(black_slot);
+            let white_name = self.tournament_engine_name(white_slot);
+            let black_name = self.tournament_engine_name(black_slot);
             (
                 game,
                 white_slot,
@@ -2990,18 +3505,18 @@ impl SiliconBoardApp {
             options,
             engine_slots,
         ) = prepared;
-        // A fresh per-game seed: games that start from the same position then
-        // get independent book lines instead of replaying one fixed sequence,
-        // which is what makes a match statistically meaningful (audit §2.7).
-        let generation = self
-            .tournament
-            .as_ref()
-            .map_or(0, |session| session.generation);
-        self.book_picker = BookPicker::with_seed(book_seed(generation, number));
-        self.game = game;
-        self.ending = None;
-        self.pgn_termination = None;
-        self.pgn_info = None;
+        // A fresh seed per opening: games that start from the same position
+        // then get independent book lines instead of replaying one fixed
+        // sequence, which is what makes a match statistically meaningful
+        // (audit §2.7).
+        let seed = self.tournament.as_ref().map_or(0, |session| {
+            let opening = tournament::opening_number(&session.config, number - 1);
+            book_seed(session.generation, opening)
+        });
+        self.book_picker = BookPicker::with_seed(seed);
+        self.replace_game(game);
+        // The match writes its games to its own file.
+        self.saved_game = (self.game.id(), u64::MAX);
         self.game_started = true;
         self.mode = GameMode::EngineVsEngine;
         self.clock = Some(Clock::new(control, self.game.turn()));
@@ -3009,9 +3524,16 @@ impl SiliconBoardApp {
         // Apply the tournament's Hash and Nalimov values before the first
         // search. They are kept in the per-slot settings, so a watchdog
         // restart sends them again.
+        let first_game = self
+            .tournament
+            .as_ref()
+            .is_some_and(|session| session.replaced_options.is_empty());
         for slot in &engine_slots {
             for (name, value) in &options {
-                self.engine_settings[*slot].insert(name.clone(), value.clone());
+                let before = self.engine_settings[*slot].insert(name.clone(), value.clone());
+                if let Some(session) = self.tournament.as_mut().filter(|_| first_game) {
+                    session.replaced_options.push((*slot, name.clone(), before));
+                }
                 if let Some(host) = self.engines[*slot].as_mut() {
                     host.set_option(name, value);
                 }
@@ -3019,7 +3541,7 @@ impl SiliconBoardApp {
         }
         let engine_names: Vec<String> = engine_slots
             .iter()
-            .map(|slot| self.engine_name(*slot))
+            .map(|slot| self.tournament_engine_name(*slot))
             .collect();
         if let Some(session) = &mut self.tournament {
             session.white_slot = white_slot;
@@ -3052,6 +3574,56 @@ impl SiliconBoardApp {
                 number, total, white_name, black_name
             ),
         );
+    }
+
+    /// The name of a tournament engine: its own, with an addition when another
+    /// one in the tournament has the same.
+    fn tournament_engine_name(&self, slot: usize) -> String {
+        let engines: Vec<(String, PathBuf)> = match &self.tournament {
+            Some(session) => session
+                .config
+                .engines()
+                .iter()
+                .enumerate()
+                .map(|(slot, engine)| (self.engine_name(slot), engine.path.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        tournament::distinct_names(&engines)
+            .into_iter()
+            .nth(slot)
+            .unwrap_or_else(|| self.engine_name(slot))
+    }
+
+    /// Give the engines back the option values they had before the tournament.
+    fn restore_engine_options(&mut self) {
+        let Some(session) = self.tournament.as_mut() else {
+            return;
+        };
+        let replaced = std::mem::take(&mut session.replaced_options);
+        let options = session.config.engine_options();
+        for (slot, name, before) in replaced {
+            if self.engine_settings[slot].get(&name) != options.get(&name) {
+                // The user has changed it since; that is the value to keep.
+                continue;
+            }
+            match &before {
+                Some(value) => self.engine_settings[slot].insert(name.clone(), value.clone()),
+                None => self.engine_settings[slot].remove(&name),
+            };
+            let Some(host) = self.engines[slot].as_mut() else {
+                continue;
+            };
+            let value = before.or_else(|| {
+                host.options()
+                    .iter()
+                    .find(|option| option.name == name)
+                    .map(default_value)
+            });
+            if let Some(value) = value {
+                host.set_option(&name, &value);
+            }
+        }
     }
 
     /// Advance the tournament once per frame.
@@ -3236,8 +3808,8 @@ impl SiliconBoardApp {
             // A mate or stalemate wins over any adjudication on the same move.
             self.ending = None;
         }
-        let white_name = self.engine_name(white_slot);
-        let black_name = self.engine_name(black_slot);
+        let white_name = self.tournament_engine_name(white_slot);
+        let black_name = self.tournament_engine_name(black_slot);
         let headers = game_headers(
             &config,
             number,
@@ -3333,6 +3905,7 @@ impl SiliconBoardApp {
             .as_ref()
             .is_some_and(|session| session.phase == TournamentPhase::Finished)
         {
+            self.restore_engine_options();
             // The summary pop-up appears even when the user closed the live
             // tournament window earlier: closing it only hides the progress
             // view, never the result of the match.
@@ -3367,6 +3940,7 @@ impl SiliconBoardApp {
         for slot in 0..ENGINE_SLOTS {
             self.set_engine_analysis(slot, false);
         }
+        self.restore_engine_options();
         self.sync_position(true);
         self.tournament_window_open = false;
         self.tournament_finished_popup = true;
@@ -3405,6 +3979,7 @@ impl SiliconBoardApp {
         for slot in 0..ENGINE_SLOTS {
             self.set_engine_analysis(slot, false);
         }
+        self.restore_engine_options();
         self.sync_position(true);
         self.tournament_window_open = false;
         self.tournament_finished_popup = true;
@@ -3724,24 +4299,19 @@ impl SiliconBoardApp {
     fn load_pgn_game(
         &mut self,
         name: &str,
+        text: &str,
         import: PgnImport,
         game_number: Option<(usize, usize)>,
     ) {
         let result = import.result;
         let termination = import.termination.trim().to_string();
-        let info = PgnInfo {
-            white: import.players.0.clone(),
-            black: import.players.1.clone(),
-            white_elo: import.white_elo,
-            black_elo: import.black_elo,
-            event: import.event.clone(),
-            date: import.date.clone(),
-        };
-        self.pgn_info = (!info.is_empty()).then_some(info);
+        let loaded = pgn::LoadedPgn::new(text, &import.game);
         let mut game = import.game;
         let position_over = game.is_game_over();
         game.goto_start();
-        self.game = game;
+        self.replace_game(game);
+        self.pgn_info = PgnInfo::from_tags(loaded.tags());
+        self.loaded_pgn = Some(loaded);
         self.pgn_termination = (!termination.is_empty()).then_some(termination);
         self.ending = if position_over {
             None
@@ -3784,7 +4354,7 @@ impl SiliconBoardApp {
         match pgn::parse_pgn_with_report(&text) {
             Ok(import) => {
                 self.pgn_browser_selected = index;
-                self.load_pgn_game(&name, import, Some((index, total)));
+                self.load_pgn_game(&name, &text, import, Some((index, total)));
             }
             Err(err) => self.set_status(
                 StatusLevel::Error,
@@ -3929,6 +4499,9 @@ impl SiliconBoardApp {
 
     /// Open a database, or offer to import a PGN/Scid file as a new one.
     fn open_database_path(&mut self, path: PathBuf) {
+        if self.database_busy() {
+            return;
+        }
         let scid = crate::database::scid::detect(&path);
         let is_sbd = path
             .extension()
@@ -3955,8 +4528,11 @@ impl SiliconBoardApp {
         self.set_status(StatusLevel::Info, format!("Opening {name}…"));
         let tx = self.events_tx.clone();
         self.spawn(async move {
+            let progress_tx = tx.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                let info = database::open(&path)?;
+                let info = database::open_with_progress(&path, &mut |progress| {
+                    progress_tx.send(AppEvent::DatabaseConverting { request, progress });
+                })?;
                 let stats = database::stats(&path)?;
                 Ok::<_, database::DbError>((info, stats))
             })
@@ -3975,19 +4551,18 @@ impl SiliconBoardApp {
         &mut self,
         title: String,
         description: String,
-        source: PathBuf,
+        source: Option<PathBuf>,
         target: PathBuf,
     ) {
         let options = ImportOptions {
             validate_moves: self.database.validate_moves,
-            index_positions: self.database.index_positions,
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let name = source
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         self.database.job = Some(RunningJob {
-            title: format!("Importing {name}…"),
+            title: match &source {
+                Some(source) => format!("Importing {}…", file_name_of(source)),
+                None => "Creating the database…".to_string(),
+            },
             progress: JobProgress::default(),
             cancel: cancel.clone(),
         });
@@ -3999,16 +4574,27 @@ impl SiliconBoardApp {
                     progress_tx.send(AppEvent::DatabaseProgress { progress });
                 };
                 database::create(&target, &title, &description)?;
-                let summary =
-                    database::import_file(&target, &source, &options, &mut progress, &cancel)?;
+                let summary = match source {
+                    Some(source) => {
+                        let summary = database::import_file(
+                            &target,
+                            &source,
+                            &options,
+                            &mut progress,
+                            &cancel,
+                        )?;
+                        import_message(&summary)
+                    }
+                    None => "The database is ready. Database → Save game… fills it.".to_string(),
+                };
                 let info = database::open(&target)?;
                 let stats = database::stats(&target)?;
                 Ok::<_, database::DbError>((info, stats, summary))
             })
             .await;
             let event = match result {
-                Ok(Ok((info, stats, summary))) => AppEvent::DatabaseDone {
-                    message: import_message(&summary),
+                Ok(Ok((info, stats, message))) => AppEvent::DatabaseDone {
+                    message,
                     error: false,
                     refresh: Some((info, stats)),
                 },
@@ -4146,17 +4732,24 @@ impl SiliconBoardApp {
                     .info
                     .as_ref()
                     .map_or_else(|| "database".to_string(), |info| info.title.clone());
-                self.load_pgn_game(&name, import, None);
+                self.load_pgn_game(&name, text, import, None);
                 // "Everything else is closed": the file browser from a PGN
                 // that happened to be open makes no sense beside a database
                 // game, so it goes with the database windows.
                 self.clear_pgn_browser();
+                self.stored_game = self.database.info.as_ref().map(|info| StoredGame {
+                    path: info.path.clone(),
+                    game: DbGame {
+                        id,
+                        text: text.to_string(),
+                    },
+                });
                 self.database.selected = Some(id);
                 self.database.visible = false;
                 // A game found through a Position search opens at that
                 // position, not at move one.
-                if let Some(key) = self.database.applied.position {
-                    if let Some(ply) = self.game.goto_position_key(key) {
+                if let Some(target) = &self.database.applied.position {
+                    if let Some(ply) = self.game.goto_position_key(target.key) {
                         self.set_status(
                             StatusLevel::Info,
                             format!(
@@ -4173,6 +4766,241 @@ impl SiliconBoardApp {
                 self.set_status(StatusLevel::Error, message);
             }
         }
+    }
+
+    /// Game → Game details…: show the tags of the game on the board.
+    fn open_game_details(&mut self) {
+        if self.live_play() {
+            self.set_status(
+                StatusLevel::Warning,
+                "Finish the running game first.".to_string(),
+            );
+            return;
+        }
+        let tags = match &self.loaded_pgn {
+            Some(loaded) => loaded.tags().to_vec(),
+            None => {
+                let mut tags = game_details::empty_tags();
+                let today = crate::tournament::format_date(database::store::unix_now());
+                game_details::set_tag(&mut tags, "Date", &today);
+                if self.mode != GameMode::Analysis {
+                    for color in [PieceColor::White, PieceColor::Black] {
+                        let name = self.player_bar(color).name;
+                        game_details::set_tag(&mut tags, colour_name(color), &name);
+                    }
+                }
+                tags
+            }
+        };
+        let openings = OpeningNames::built_in();
+        let eco = self
+            .game
+            .tree()
+            .main_line()
+            .iter()
+            .rev()
+            .find_map(|node| openings.eco_for(&self.game.tree().node(*node).ply.after))
+            .map(str::to_string);
+        self.game_details = Some(GameDetails::new(
+            tags,
+            pgn::result_token(&self.game, self.current_ending()),
+            self.result_is_decided(),
+            eco,
+        ));
+    }
+
+    /// Whether the moves or the play gave the result, not a person or a file.
+    fn result_is_decided(&self) -> bool {
+        shakmaty::Position::is_game_over(&self.game.final_position())
+            || self
+                .current_ending()
+                .is_some_and(|ending| !matches!(ending, Ending::FromPgn { .. }))
+    }
+
+    /// Give the game on the board other tags.
+    fn set_game_tags(&mut self, tags: Vec<(String, String)>) {
+        if self
+            .loaded_pgn
+            .as_ref()
+            .is_some_and(|loaded| loaded.tags() == tags)
+        {
+            return;
+        }
+        if !self.result_is_decided() {
+            self.ending = game_details::tag(&tags, "Result")
+                .and_then(pgn::result_from_movetext)
+                .map(|result| Ending::FromPgn {
+                    winner: result.winner(),
+                });
+        }
+        self.pgn_info = PgnInfo::from_tags(&tags);
+        match self.loaded_pgn.as_mut() {
+            Some(loaded) => loaded.set_tags(tags),
+            None => self.loaded_pgn = Some(pgn::LoadedPgn::with_tags(tags, &self.game)),
+        }
+        // The game is not saved like this.
+        self.game.annotate(|_| {});
+    }
+
+    /// Whether the game on the board is a game of the open database.
+    fn stored_id(&self) -> Option<i64> {
+        let info = self.database.info.as_ref()?;
+        let stored = self.stored_game.as_ref()?;
+        (stored.path == info.path).then_some(stored.game.id)
+    }
+
+    /// Save the game on the board to the open database, over the game it came
+    /// from when `replace` is set.
+    fn save_game_to_database(&mut self, replace: bool) {
+        let Some(path) = self.database.info.as_ref().map(|info| info.path.clone()) else {
+            return;
+        };
+        if self.database_busy() {
+            return;
+        }
+        let old = self
+            .stored_game
+            .as_ref()
+            .filter(|stored| replace && stored.path == path)
+            .map(|stored| stored.game.clone());
+        let text = self.game_pgn();
+        let game = (self.game.id(), self.game.revision());
+        self.edit_database(path, move |path| {
+            let stored = database::save_game(path, old.as_ref(), &text)?;
+            Ok(DatabaseEdit::Saved { game, stored })
+        });
+    }
+
+    /// Delete a game from the open database.
+    fn delete_database_game(&mut self, id: i64) {
+        let Some(path) = self.database.info.as_ref().map(|info| info.path.clone()) else {
+            return;
+        };
+        self.edit_database(path, move |path| {
+            database::delete_game(path, id)?;
+            Ok(DatabaseEdit::Deleted(id))
+        });
+    }
+
+    /// Change one game in the background, then count again.
+    fn edit_database(
+        &mut self,
+        path: PathBuf,
+        edit: impl FnOnce(&Path) -> Result<DatabaseEdit, database::DbError> + Send + 'static,
+    ) {
+        let tx = self.events_tx.clone();
+        self.spawn(async move {
+            let file = path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let edit = edit(&file)?;
+                Ok::<_, database::DbError>((edit, database::stats(&file)?))
+            })
+            .await;
+            let outcome = match outcome {
+                Ok(Ok(done)) => Ok(done),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            tx.send(AppEvent::DatabaseEdited { path, outcome });
+        });
+    }
+
+    /// React to a game that was saved or deleted.
+    fn handle_database_edit(
+        &mut self,
+        path: PathBuf,
+        outcome: Result<(DatabaseEdit, DbStats), String>,
+    ) {
+        let (edit, stats) = match outcome {
+            Ok(done) => done,
+            Err(err) => {
+                self.database.message = Some((true, err.clone()));
+                self.set_status(StatusLevel::Error, err);
+                return;
+            }
+        };
+        let message = match edit {
+            DatabaseEdit::Saved { game, stored } => {
+                let message = format!("Saved as game {} in {}.", stored.id, file_name_of(&path));
+                // Another game may be on the board by now.
+                if self.game.id() == game.0 {
+                    self.saved_game = game;
+                    self.stored_game = Some(StoredGame {
+                        path: path.clone(),
+                        game: stored,
+                    });
+                }
+                message
+            }
+            DatabaseEdit::Deleted(id) => {
+                if self.stored_id() == Some(id) {
+                    // It is only on the board now.
+                    self.stored_game = None;
+                    self.saved_game = (0, 0);
+                }
+                format!("Deleted game {id}.")
+            }
+        };
+        let open = self.database.info.as_ref().map(|info| &info.path) == Some(&path);
+        if open {
+            self.database.stats = Some(stats);
+            self.database.message = None;
+            self.database.total = None;
+            self.explorer.reset();
+            self.refresh_database_page_from(self.database.visible_page.saturating_sub(1));
+        }
+        self.set_status(StatusLevel::Info, message);
+    }
+
+    /// Whether the opening explorer is on screen. It rests while a game is
+    /// played, because its search would take the processor from the engines.
+    fn explorer_shown(&self) -> bool {
+        self.settings.opening_explorer
+            && self.database.info.is_some()
+            && self.setup.is_none()
+            && !self.live_play()
+            && !self
+                .tournament
+                .as_ref()
+                .is_some_and(TournamentSession::active)
+    }
+
+    /// Look the position on the board up for the opening explorer.
+    fn explore_position(&mut self) {
+        if !self.explorer_shown() {
+            return;
+        }
+        let Some(info) = &self.database.info else {
+            return;
+        };
+        let filter = GameFilter {
+            position: None,
+            material: None,
+            ..self.database.applied.clone()
+        };
+        let key = self.game.zobrist();
+        let Some(search) = self.explorer.next(&info.path, &filter, key) else {
+            return;
+        };
+        let path = info.path.clone();
+        let target = PositionTarget::from(&self.game);
+        let tx = self.events_tx.clone();
+        self.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                database::explore(&path, &filter, &target, &search.cancel)
+            })
+            .await;
+            let outcome = match outcome {
+                Ok(Ok(explored)) => explored.map(Ok),
+                Ok(Err(err)) => Some(Err(err.to_string())),
+                Err(err) => Some(Err(err.to_string())),
+            };
+            tx.send(AppEvent::DatabaseExplored {
+                generation: search.generation,
+                key,
+                outcome,
+            });
+        });
     }
 
     /// Run a write job (cleanup, add games, export) with a progress strip.
@@ -4300,7 +5128,6 @@ impl SiliconBoardApp {
         };
         let options = ImportOptions {
             validate_moves: self.database.validate_moves,
-            index_positions: self.database.index_positions,
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.database.job = Some(RunningJob {
@@ -4429,103 +5256,6 @@ impl SiliconBoardApp {
         }
     }
 
-    /// Re-index every position of every game in the open database.
-    fn rebuild_position_index(&mut self) {
-        let Some(info) = self.database.info.clone() else {
-            return;
-        };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.database.job = Some(RunningJob {
-            title: "Indexing positions…".to_string(),
-            progress: JobProgress::default(),
-            cancel: cancel.clone(),
-        });
-        let tx = self.events_tx.clone();
-        let path = info.path.clone();
-        self.spawn(async move {
-            let progress_tx = tx.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let mut progress = |games: u64, total: u64| {
-                    progress_tx.send(AppEvent::DatabaseProgress {
-                        progress: JobProgress {
-                            games,
-                            total_games: Some(total),
-                            bytes: 0,
-                            total_bytes: 0,
-                        },
-                    });
-                };
-                database::rebuild_position_index(&path, &mut progress, &cancel)
-            })
-            .await;
-            match result {
-                Ok(Ok(count)) => {
-                    Self::database_refresh_event(
-                        &tx,
-                        info.path.clone(),
-                        format!("Position index rebuilt for {count} games."),
-                    );
-                }
-                Ok(Err(err)) => tx.send(AppEvent::DatabaseDone {
-                    message: err.to_string(),
-                    error: true,
-                    refresh: None,
-                }),
-                Err(err) => tx.send(AppEvent::DatabaseDone {
-                    message: err.to_string(),
-                    error: true,
-                    refresh: None,
-                }),
-            }
-        });
-    }
-
-    /// Delete the position index and compact the database file.
-    fn remove_position_index(&mut self) {
-        let Some(info) = self.database.info.clone() else {
-            return;
-        };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.database.job = Some(RunningJob {
-            title: "Removing position index…".to_string(),
-            progress: JobProgress::default(),
-            cancel: cancel.clone(),
-        });
-        let tx = self.events_tx.clone();
-        let path = info.path.clone();
-        self.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                database::remove_position_index(&path, &cancel)
-            })
-            .await;
-            match result {
-                Ok(Ok(rows)) => {
-                    Self::database_refresh_event(
-                        &tx,
-                        info.path.clone(),
-                        if rows == 0 {
-                            "There was no position index; the database was compacted.".to_string()
-                        } else {
-                            format!(
-                                "Removed the position index ({rows} rows); the database was compacted."
-                            )
-                        },
-                    );
-                }
-                Ok(Err(err)) => tx.send(AppEvent::DatabaseDone {
-                    message: err.to_string(),
-                    error: true,
-                    refresh: None,
-                }),
-                Err(err) => tx.send(AppEvent::DatabaseDone {
-                    message: err.to_string(),
-                    error: true,
-                    refresh: None,
-                }),
-            }
-        });
-    }
-
     /// Reload the counts in the background and report `message` with them.
     fn database_refresh_event(tx: &EventSender, path: PathBuf, message: String) {
         let tx = tx.clone();
@@ -4557,8 +5287,37 @@ impl SiliconBoardApp {
         });
     }
 
+    /// Whether a database job is running. The user is told, and sees the window
+    /// with its progress and the Cancel button: closing the database or
+    /// starting a second job would leave the first one running unseen.
+    fn database_busy(&mut self) -> bool {
+        let Some(job) = self.database.job.as_ref() else {
+            return false;
+        };
+        let message = format!("{} Wait until it is done, or cancel it first.", job.title);
+        if self.database.info.is_some() {
+            self.database.screen = DbScreen::Overview;
+        }
+        self.database.visible = true;
+        self.set_status(StatusLevel::Warning, message);
+        true
+    }
+
     /// Act on what the database windows asked for.
     fn perform_database_action(&mut self, action: DbAction) {
+        let starts_job = matches!(
+            action,
+            DbAction::Create { .. }
+                | DbAction::RemoveDuplicates
+                | DbAction::RemoveEmptyGames
+                | DbAction::AddGames
+                | DbAction::ExportPgn
+                | DbAction::DeleteDatabase
+                | DbAction::DeleteGame(_)
+        );
+        if starts_job && self.database_busy() {
+            return;
+        }
         match action {
             DbAction::None => {}
             DbAction::Close => self.database.visible = false,
@@ -4589,8 +5348,6 @@ impl SiliconBoardApp {
             DbAction::Page(page) => self.refresh_database_page_from(page),
             DbAction::RevealInFileManager => self.reveal_database_file(),
             DbAction::DeleteDatabase => self.delete_database_file(),
-            DbAction::RebuildPositions => self.rebuild_position_index(),
-            DbAction::RemovePositions => self.remove_position_index(),
             DbAction::Sort(key) => {
                 if self.database.sort == key {
                     self.database.sort_dir = match self.database.sort_dir {
@@ -4620,6 +5377,7 @@ impl SiliconBoardApp {
                     tx.send(AppEvent::DatabaseGame { id, outcome });
                 });
             }
+            DbAction::DeleteGame(id) => self.delete_database_game(id),
             DbAction::CancelJob => {
                 if let Some(job) = self.database.job.as_ref() {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4640,10 +5398,9 @@ impl SiliconBoardApp {
     /// position. The engine stays loaded either way.
     fn set_engine_analysis(&mut self, slot: usize, enabled: bool) {
         self.analysis_on[slot] = enabled;
-        let fen = self.game.fen();
-        let goal = self.goal_for(slot);
+        let (position, goal) = self.engine_task(slot);
         if let Some(host) = self.engines[slot].as_mut() {
-            host.set_analysis(enabled, &fen, goal);
+            host.set_analysis(enabled, position, goal);
         }
     }
 
@@ -4925,10 +5682,10 @@ impl SiliconBoardApp {
             );
             return;
         }
-        let fen = self.game.fen();
+        let position = SearchPosition::from(&self.game);
         if let Some(host) = self.engines[slot].as_mut() {
             host.set_position(
-                &fen,
+                position,
                 SearchGoal::Evaluate(GoControl::MoveTime(EVALUATION_MS)),
             );
         }
@@ -4959,7 +5716,9 @@ impl SiliconBoardApp {
         self.draw_offer = None;
         let letter = slot_letter(slot);
         let white_to_move = self.game.turn() == PieceColor::White;
-        let score = result.map(|score| eval_panel::white_point_of_view(score, white_to_move));
+        let score = result
+            .score
+            .map(|score| eval_panel::white_point_of_view(score, white_to_move));
         if accepts_draw(score) {
             self.ending = Some(Ending::DrawAgreed);
             self.set_status(
@@ -5005,7 +5764,25 @@ impl SiliconBoardApp {
     /// call is one tap: the mover's increment is added and the turn passes.
     fn sync_clock(&mut self, ctx: &egui::Context) {
         let turn = self.game.turn();
-        let playing = self.live_play();
+        let mut playing = self.live_play();
+        // The engines may still be clearing their memory for this game. Their
+        // time starts when they are ready.
+        let preparing =
+            self.mode
+                .engine_slots()
+                .iter()
+                .chain(self.tournament.iter().flat_map(|session| {
+                    session.engine_slots.iter().filter(|_| session.is_playing())
+                }))
+                .any(|slot| {
+                    self.engines[*slot]
+                        .as_ref()
+                        .is_some_and(EngineHost::is_preparing)
+                });
+        if playing && preparing {
+            ctx.request_repaint_after(CLOCK_REFRESH);
+            playing = false;
+        }
         let Some(clock) = self.clock.as_mut() else {
             return;
         };
@@ -5016,7 +5793,7 @@ impl SiliconBoardApp {
             }
             clock.start();
             // Commits the running side; a side that has run out is flagged here.
-            if clock.remaining_ms(clock.side) == 0 {
+            if clock.time_is_up() {
                 clock.pause();
             }
         } else {
@@ -5083,7 +5860,9 @@ impl SiliconBoardApp {
     /// gives it), `You` for the human, or the colour in analysis mode.
     fn player_bar(&self, color: PieceColor) -> PlayerBar {
         let name = match &self.tournament {
-            Some(session) if session.active() => self.engine_name(session.slot_for_color(color)),
+            Some(session) if session.active() => {
+                self.tournament_engine_name(session.slot_for_color(color))
+            }
             _ => match self.mode {
                 GameMode::Analysis => self
                     .pgn_player_name(color)
@@ -5214,10 +5993,7 @@ impl SiliconBoardApp {
                 return;
             }
         };
-        self.game = GameState::from_position(chess);
-        self.ending = None;
-        self.pgn_termination = None;
-        self.pgn_info = None;
+        self.replace_game(GameState::from_position(chess));
         self.game_started = false;
         self.clear_pgn_browser();
         self.reset_clock();
@@ -5280,10 +6056,7 @@ impl SiliconBoardApp {
             return;
         }
 
-        self.game = game;
-        self.ending = None;
-        self.pgn_termination = None;
-        self.pgn_info = None;
+        self.replace_game(game);
         self.game_started = false;
         self.view.clear_selection();
         // A play mode of its own: the PGN browser closes, the clock starts
@@ -5392,6 +6165,12 @@ impl SiliconBoardApp {
             // Start begins the game; Abort pauses it. The engines are then
             // switched on or off below, with the game state already set.
             self.game_started = enabled;
+            if let (true, Some(node)) = (enabled, self.game.current_node()) {
+                // The game goes on from the variation on the board, so that
+                // becomes the game.
+                self.game.promote(node, true);
+            }
+            self.paused_by_browsing = [false; ENGINE_SLOTS];
         }
         let mut live = 0usize;
         let slots: Vec<usize> = self
@@ -5552,31 +6331,62 @@ impl SiliconBoardApp {
         arrows
     }
 
+    /// The lines of an engine card in SAN.
+    fn card_lines(&mut self, slot: usize, view: Option<&EngineView>) -> Vec<CardLine> {
+        let Some(view) = view else {
+            return vec![CardLine::default()];
+        };
+        let fen = view.searched_fen.as_deref().unwrap_or_default();
+        let cache = &mut self.pv_cache[slot];
+        let lines: Vec<&EngineStats> = std::iter::once(&view.stats).chain(&view.more).collect();
+        cache.truncate(lines.len());
+        // The game a line belongs to, read once when a line has changed.
+        let mut game: Option<GameState> = None;
+        let mut card = Vec::with_capacity(lines.len());
+        for (index, stats) in lines.into_iter().enumerate() {
+            let fresh = cache
+                .get(index)
+                .is_some_and(|cached| cached.fen == fen && cached.uci == stats.pv);
+            if !fresh {
+                let game = game.get_or_insert_with(|| {
+                    GameState::from_fen(fen).unwrap_or_else(|_| self.game.clone())
+                });
+                let entry = PvCache {
+                    fen: fen.to_string(),
+                    uci: stats.pv.clone(),
+                    san: Arc::new(game.uci_moves_to_san(&stats.pv)),
+                };
+                cache.truncate(index);
+                cache.push(entry);
+            }
+            card.push(CardLine {
+                score: stats.score,
+                stale: eval_panel::score_is_stale(stats.depth, stats.score_depth),
+                san: Arc::clone(&cache[index].san),
+            });
+        }
+        card
+    }
+
+    /// Read the evaluation curve again when the game has changed, and return
+    /// the point in it that belongs to the board.
+    fn refresh_curve(&mut self) -> Option<usize> {
+        let key = (self.game.id(), self.game.revision());
+        if self.curve.as_ref().is_none_or(|(of, _)| *of != key) {
+            self.curve = Some((key, Curve::read(&self.game)));
+        }
+        // In a variation this is the move it branches off from.
+        let tree = self.game.tree();
+        let path = tree.path(self.game.current_node());
+        let on_main = path.iter().take_while(|node| tree.is_main(**node));
+        on_main.count().checked_sub(1)
+    }
+
     /// Snapshot of the evaluation panel for this frame.
     fn eval_summary(&mut self) -> EvalSummary {
-        let fen = self.game.fen();
         let cards = [0usize, 1].map(|slot| {
             let view = self.engines[slot].as_ref().map(EngineHost::view);
-            let pv_san = match view.as_ref() {
-                Some(v) if !v.stats.pv.is_empty() => {
-                    let fresh = self.pv_cache[slot]
-                        .as_ref()
-                        .is_some_and(|cache| cache.fen == fen && cache.uci == v.stats.pv);
-                    if !fresh {
-                        let san = Arc::new(self.game.uci_moves_to_san(&v.stats.pv));
-                        self.pv_cache[slot] = Some(PvCache {
-                            fen: fen.clone(),
-                            uci: v.stats.pv.clone(),
-                            san: Arc::clone(&san),
-                        });
-                    }
-                    self.pv_cache[slot]
-                        .as_ref()
-                        .map(|cache| Arc::clone(&cache.san))
-                        .unwrap_or_default()
-                }
-                _ => Arc::new(Vec::new()),
-            };
+            let lines = self.card_lines(slot, view.as_ref());
             // A play-mode engine's button says whether the game is running, but
             // only the engines the mode plays with follow the game. An engine
             // that is merely loaded stays at play.
@@ -5592,7 +6402,7 @@ impl SiliconBoardApp {
                 slot,
                 view,
                 binary_path: self.engines[slot].as_ref().map(EngineHost::binary_path),
-                pv_san,
+                lines,
                 running,
                 toggle_enabled: playing_slot
                     && !self
@@ -5607,6 +6417,8 @@ impl SiliconBoardApp {
             .is_some_and(TournamentSession::active);
         EvalSummary {
             cards,
+            line_count: self.settings.analysis_lines.clamp(1, MAX_LINES),
+            analysing: self.mode == GameMode::Analysis && !tournament_active,
             engine_choices: self.engine_choices(),
             outcome: self.result_text().unwrap_or_else(|| self.game.outcome()),
             event_and_date: self.pgn_info.as_ref().and_then(PgnInfo::event_and_date),
@@ -5672,6 +6484,7 @@ impl eframe::App for SiliconBoardApp {
                     .unwrap_or(crate::assets::DEFAULT_PIECE_SET),
             ),
             ply_count: self.game.total_plies(),
+            shelved_game: self.shelved.is_some(),
             tournament_running: self
                 .tournament
                 .as_ref()
@@ -5679,6 +6492,7 @@ impl eframe::App for SiliconBoardApp {
             tournament_has_run: self.tournament.is_some(),
             pgn_games_available: self.pgn_collection.is_some(),
             database_loaded: self.database.info.is_some(),
+            opening_explorer: self.settings.opening_explorer,
         };
         let human_to_move = if self
             .tournament
@@ -5691,6 +6505,7 @@ impl eframe::App for SiliconBoardApp {
                 GameMode::Analysis => true,
                 _ => {
                     self.game_started
+                        && self.shows_last_move()
                         && self.mode.seat(self.game.turn()) == Seat::Human
                         && self.current_ending().is_none()
                 }
@@ -5717,44 +6532,6 @@ impl eframe::App for SiliconBoardApp {
                 }
             });
 
-        let follow = self.game.cur_ply() != self.last_ply;
-        self.last_ply = self.game.cur_ply();
-        let figurines_move_list = self.settings.figurines_move_list;
-        let revision = self.game.revision();
-        if self
-            .pgn_cache
-            .as_ref()
-            .is_none_or(|(rev, _)| *rev != revision)
-        {
-            self.pgn_cache = Some((revision, self.game.pgn_lines()));
-        }
-        let (cached_revision, lines) = self.pgn_cache.take().unwrap_or((revision, Vec::new()));
-        let refresh_layouts = self
-            .pgn_galleys
-            .as_ref()
-            .is_none_or(|(rev, figs, _)| *rev != revision || *figs != figurines_move_list);
-        if refresh_layouts {
-            let mut galleys = vec![None; self.game.total_plies() + 1];
-            for line in &lines {
-                for (entry, color) in [
-                    (&line.white, theme::WHITE_MOVE),
-                    (&line.black, theme::BLACK_MOVE),
-                ] {
-                    let Some(entry) = entry else { continue };
-                    let job =
-                        crate::gui::figurines::san_job(ui, &entry.san, color, figurines_move_list);
-                    let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
-                    if let Some(slot) = galleys.get_mut(entry.ply) {
-                        *slot = Some(galley);
-                    }
-                }
-            }
-            self.pgn_galleys = Some((revision, figurines_move_list, galleys));
-        }
-        let (galley_revision, galley_figurines, galleys) =
-            self.pgn_galleys
-                .take()
-                .unwrap_or((revision, figurines_move_list, Vec::new()));
         let move_list_height = self
             .settings
             .panels
@@ -5770,25 +6547,28 @@ impl eframe::App for SiliconBoardApp {
         // The bottom move list shows the result token; when the game came from
         // a PGN with a `Termination` tag, show the reason next to it.
         let result = result_label(result, self.pgn_termination.as_deref());
+        let mut move_list_action = None;
         let move_list = egui::Panel::bottom("move_list")
             .resizable(true)
             .default_size(move_list_height)
             .min_size(MIN_MOVE_LIST_HEIGHT)
             .show(ui, |ui| {
-                pgn_panel::show(
-                    ui,
-                    &mut self.game,
-                    &lines,
-                    &galleys,
-                    follow,
-                    figurines_move_list,
-                    result.as_deref(),
-                );
+                let options = MoveListOptions {
+                    editable: self.game_is_editable(),
+                    browsing: self.game_started && !self.shows_last_move(),
+                    undo: self.undo_label(),
+                    figurines: self.settings.figurines_move_list,
+                    result: result.as_deref(),
+                };
+                move_list_action = self.move_list.show(ui, &self.game, options);
             });
-        self.pgn_cache = Some((cached_revision, lines));
-        self.pgn_galleys = Some((galley_revision, galley_figurines, galleys));
+        if let Some(action) = move_list_action {
+            self.perform_move_list_action(action);
+        }
 
         let summary = self.eval_summary();
+        let curve_point = self.refresh_curve();
+        let progress = self.game_analysis.as_ref().map(GameAnalysis::progress);
         let dashboard_width = self
             .settings
             .panels
@@ -5804,6 +6584,9 @@ impl eframe::App for SiliconBoardApp {
             None
         };
         let mut setup_action = SetupAction::None;
+        let mut curve_action = None;
+        let explorer_shown = self.explorer_shown();
+        let mut explorer_action = None;
         let dashboard = egui::Panel::right("evaluation")
             .resizable(true)
             .default_size(dashboard_width)
@@ -5838,11 +6621,51 @@ impl eframe::App for SiliconBoardApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(action) = eval_panel::show(ui, &summary) {
+                        let curve = self.curve.as_ref().and_then(|(_, curve)| curve.as_ref());
+                        let card = |ui: &mut egui::Ui| {
+                            if curve.is_some() || progress.is_some() {
+                                curve_action =
+                                    analysis_ui::curve_card(ui, curve, curve_point, progress);
+                            }
+                            let info = self.database.info.as_ref().filter(|_| explorer_shown);
+                            if let Some(info) = info {
+                                let filter = GameFilter {
+                                    position: None,
+                                    material: None,
+                                    ..self.database.applied.clone()
+                                };
+                                explorer_action = explorer::card(
+                                    ui,
+                                    &info.title,
+                                    self.explorer.result(self.game.zobrist()),
+                                    filter != GameFilter::default(),
+                                    human_to_move,
+                                );
+                            }
+                        };
+                        if let Some(action) = eval_panel::show(ui, &summary, card) {
                             requested = Some(action);
                         }
                     });
             });
+        match curve_action {
+            Some(CurveAction::Show(node)) => {
+                self.perform_move_list_action(MoveListAction::Show(node));
+            }
+            Some(CurveAction::Stop) => self.end_game_analysis("Game analysis stopped."),
+            None => {}
+        }
+        match explorer_action {
+            Some(ExplorerAction::Play(m)) => {
+                self.view.clear_selection();
+                self.apply_board_action(BoardAction::RequestMove { m });
+            }
+            Some(ExplorerAction::ShowGames) => {
+                let action = self.database.search_position(&self.game.fen());
+                self.perform_database_action(action);
+            }
+            None => {}
+        }
         match setup_action {
             SetupAction::Close => self.close_setup_board(),
             SetupAction::Cancel => self.cancel_setup_board(),
@@ -5885,6 +6708,44 @@ impl eframe::App for SiliconBoardApp {
                 DialogOutcome::Apply(control) => {
                     self.time_dialog = None;
                     self.set_time_control(control);
+                }
+            }
+        }
+
+        if let Some(dialog) = self.analysis_dialog.as_mut() {
+            let engines = [0, 1].map(|slot| {
+                self.engines[slot]
+                    .as_ref()
+                    .filter(|host| host.status() != AnalysisStatus::Offline)
+                    .map(|host| host.view())
+                    .map(|view| view.name.unwrap_or(view.binary_name))
+            });
+            let moves = self.game.tree().main_line().len();
+            let positions = if moves == 0 { 0 } else { moves + 1 };
+            match dialog.show(&ctx, &engines, positions) {
+                AnalysisDialogOutcome::Open => {}
+                AnalysisDialogOutcome::Cancel => self.analysis_dialog = None,
+                AnalysisDialogOutcome::Start(options) => {
+                    self.analysis_dialog = None;
+                    self.start_game_analysis(options);
+                }
+            }
+        }
+
+        let title = self.database.info.as_ref().map(|info| info.title.clone());
+        let stored = self.stored_id();
+        if let Some(dialog) = self.game_details.as_mut() {
+            match dialog.show(&ctx, title.as_deref(), stored) {
+                DetailsOutcome::Open => {}
+                DetailsOutcome::Cancel => self.game_details = None,
+                DetailsOutcome::Apply(tags) => {
+                    self.game_details = None;
+                    self.set_game_tags(tags);
+                }
+                DetailsOutcome::Save { tags, replace } => {
+                    self.game_details = None;
+                    self.set_game_tags(tags);
+                    self.save_game_to_database(replace);
                 }
             }
         }
@@ -6034,6 +6895,7 @@ fn action_conflicts_with_tournament(action: MenuAction) -> bool {
     matches!(
         action,
         MenuAction::NewGame
+            | MenuAction::RestoreGame
             | MenuAction::OpenSetupBoard
             | MenuAction::StartFromFen
             | MenuAction::SetMode(_)
@@ -6042,6 +6904,9 @@ fn action_conflicts_with_tournament(action: MenuAction) -> bool {
             | MenuAction::LoadFen
             | MenuAction::LoadEngine(_)
             | MenuAction::ToggleEngine(_)
+            | MenuAction::AddEngineLine { .. }
+            | MenuAction::OpenGameAnalysis
+            | MenuAction::OpenGameDetails
             | MenuAction::StartAnalysis
             | MenuAction::ToggleBookInGames
             | MenuAction::Resign
@@ -6057,6 +6922,7 @@ fn action_conflicts_with_setup(action: MenuAction) -> bool {
     matches!(
         action,
         MenuAction::NewGame
+            | MenuAction::RestoreGame
             | MenuAction::OpenSetupBoard
             | MenuAction::StartFromFen
             | MenuAction::SetMode(_)
@@ -6064,6 +6930,9 @@ fn action_conflicts_with_setup(action: MenuAction) -> bool {
             | MenuAction::ShowPgnGames
             | MenuAction::LoadEngine(_)
             | MenuAction::ToggleEngine(_)
+            | MenuAction::AddEngineLine { .. }
+            | MenuAction::OpenGameAnalysis
+            | MenuAction::OpenGameDetails
             | MenuAction::StartAnalysis
             | MenuAction::StopAnalysis
             | MenuAction::ToggleBookInGames
@@ -6080,12 +6949,13 @@ fn action_conflicts_with_setup(action: MenuAction) -> bool {
 /// option values, with the global `SyzygyPath` overlaid — inserted when
 /// tablebases are configured and switched on, and removed when they are
 /// cleared or switched off, so a stale value saved for an engine file cannot
-/// survive either.
+/// survive either. The number of lines is set for each search, not here.
 fn engine_startup_settings(
     saved: &BTreeMap<String, String>,
     settings: &Settings,
 ) -> BTreeMap<String, String> {
     let mut map = saved.clone();
+    map.remove(MULTI_PV);
     match (
         settings.tablebases_in_engines,
         settings.tablebase_path.as_ref(),
@@ -6249,10 +7119,18 @@ mod tests {
     }
 
     #[test]
-    fn a_tournament_game_gets_its_own_book_seed() {
+    fn a_tournament_opening_gets_its_own_book_seed() {
         let first = book_seed(7, 1);
-        assert_eq!(first, book_seed(7, 1), "one game always gets the same seed");
-        assert_ne!(first, book_seed(7, 2), "the next game gets a new sequence");
+        assert_eq!(
+            first,
+            book_seed(7, 1),
+            "one opening always gets the same seed"
+        );
+        assert_ne!(
+            first,
+            book_seed(7, 2),
+            "the next opening gets a new sequence"
+        );
         assert_ne!(first, book_seed(8, 1), "a new match starts afresh");
     }
 
@@ -6369,6 +7247,200 @@ mod game_flow_tests {
         app
     }
 
+    /// An app without engines.
+    fn plain_app() -> SiliconBoardApp {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        SiliconBoardApp::unloaded(runtime, egui::Context::default())
+    }
+
+    /// Load the first game of `text`, as File → Open PGN does.
+    fn load_text(app: &mut SiliconBoardApp, text: &str) {
+        let import = pgn::parse_pgn_with_report(text).unwrap();
+        app.load_pgn_game("test.pgn", text, import, None);
+    }
+
+    #[test]
+    fn the_move_list_changes_the_game_and_takes_a_deletion_back() {
+        let mut app = plain_app();
+        load_text(
+            &mut app,
+            "[White \"A\"]\n\n1. e4 e5 (1... c5 2. Nf3) 2. Nf3 1-0\n",
+        );
+        assert!(!app.game_is_unsaved());
+        let e4 = app.game.tree().main_line()[0];
+        let c5 = app.game.tree().children(Some(e4))[1];
+        app.perform_move_list_action(MoveListAction::ToggleNag(c5, 1));
+        app.perform_move_list_action(MoveListAction::SetComment(Some(c5), "sharp".into()));
+        app.perform_move_list_action(MoveListAction::Show(c5));
+        assert!(app.game_is_unsaved());
+        assert!(app
+            .game_pgn()
+            .contains("1. e4 e5 (1... c5 $1 {sharp} 2. Nf3) 2. Nf3 1-0"));
+
+        app.perform_move_list_action(MoveListAction::DeleteVariation(c5));
+        assert_eq!(app.game.cur_ply(), 1, "the board left the variation");
+        assert!(app.game_pgn().contains("1. e4 e5 2. Nf3 1-0"));
+        assert_eq!(app.undo_label(), Some("delete"));
+        app.perform_move_list_action(MoveListAction::Undo);
+        assert!(app.game_pgn().contains("(1... c5 $1 {sharp} 2. Nf3)"));
+        assert_eq!(app.undo_label(), None);
+
+        // A running game cannot be changed.
+        app.mode = GameMode::EngineVsEngine;
+        app.perform_move_list_action(MoveListAction::Delete(e4));
+        assert_eq!(app.game.tree().main_line().len(), 3);
+    }
+
+    #[test]
+    fn an_unsaved_game_can_be_brought_back() {
+        let mut app = plain_app();
+        let ctx = egui::Context::default();
+        app.game.apply_uci("e2e4").unwrap();
+        load_text(&mut app, "[White \"A\"]\n\n1. d4 1-0\n");
+        assert!(app.pgn_info.is_some());
+        app.perform(MenuAction::RestoreGame, &ctx);
+        assert_eq!(app.game.total_plies(), 1);
+        assert!(app.pgn_info.is_none() && app.ending.is_none());
+        assert!(app.game_pgn().contains("1. e4 *"));
+        assert!(app.game_is_unsaved(), "it still is not saved");
+        assert!(app.shelved.is_none(), "the loaded game had no changes");
+        // A new game sets it aside again; an empty board is not kept.
+        app.perform(MenuAction::NewGame, &ctx);
+        assert!(app.shelved.is_some());
+        app.perform(MenuAction::NewGame, &ctx);
+        app.perform(MenuAction::RestoreGame, &ctx);
+        assert_eq!(app.game.total_plies(), 1);
+    }
+
+    #[test]
+    fn starting_a_game_in_a_variation_makes_it_the_game() {
+        let mut app = plain_app();
+        load_text(&mut app, "1. e4 (1. d4 d5) 1... e5 *\n");
+        let d4 = app.game.tree().children(None)[1];
+        app.game.goto_node(Some(d4));
+        app.game.goto_end();
+        app.mode = GameMode::EngineVsEngine;
+        app.set_analysis(true);
+        assert!(app.game.on_main_line());
+        assert!(app.game_pgn().contains("1. d4 (1. e4 e5) 1... d5 *"));
+    }
+
+    #[test]
+    fn an_engine_analyses_the_whole_game() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        load_text(&mut app, "1. e4 e5 2. Qh5 Ke7 3. Qxe5# 1-0\n");
+        app.perform(MenuAction::SetAnalysisLines(3), &ctx);
+        app.start_game_analysis(AnalysisOptions {
+            slot: 0,
+            move_ms: 60,
+            add_lines: true,
+        });
+        app.game.goto_ply(2);
+        assert!(
+            run_until(&mut app, &ctx, |app| app.game_analysis.is_none()),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.status, "Game analysis finished.");
+        let text = app.game_pgn().replace('\n', " ");
+        assert!(text.contains("2... Ke7 $4 {[%eval #1]} ("), "{text}");
+        assert_eq!(app.game.cur_ply(), 2, "the board stays where it was");
+        assert_eq!(app.refresh_curve(), Some(1));
+        assert!(app.curve.as_ref().unwrap().1.is_some());
+        assert!(!app.analysis_on[0], "the engine rests again");
+
+        app.perform_move_list_action(MoveListAction::Undo);
+        assert!(!app.game_pgn().contains("eval"));
+
+        // Three lines, each with its own moves.
+        app.set_engine_analysis(0, true);
+        assert!(run_until(&mut app, &ctx, |app| {
+            let view = app.engines[0].as_ref().unwrap().view();
+            view.more.len() == 2 && view.more.iter().all(|line| line.pv.len() > 2)
+        }));
+        let summary = app.eval_summary();
+        let first: std::collections::BTreeSet<_> = summary.cards[0]
+            .lines
+            .iter()
+            .map(|line| line.san[0].clone())
+            .collect();
+        assert_eq!(first.len(), 3);
+        app.game.goto_ply(1);
+        app.sync_position(false);
+        app.game.goto_ply(2);
+        app.add_engine_line(0, 1);
+        assert!(app.status.contains("another position") || app.undo_label().is_some());
+
+        // Switching the engine off ends an analysis early.
+        app.start_game_analysis(AnalysisOptions {
+            slot: 0,
+            move_ms: 5_000,
+            add_lines: false,
+        });
+        app.logic_frame(&ctx);
+        app.toggle_engine(0);
+        app.logic_frame(&ctx);
+        assert!(app.game_analysis.is_none());
+        assert!(app.status.contains("switched off"), "{}", app.status);
+    }
+    #[test]
+    fn a_game_goes_into_the_database_and_is_edited_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mine.sbd");
+        let ctx = egui::Context::default();
+        let mut app = plain_app();
+        app.create_database("Mine".to_string(), String::new(), None, path.clone());
+        assert!(run_until(&mut app, &ctx, |app| app.database.info.is_some()));
+
+        for uci in ["e2e4", "c7c5"] {
+            app.game.apply_uci(uci).unwrap();
+        }
+        app.perform(MenuAction::OpenGameDetails, &ctx);
+        assert!(app.game_details.take().is_some());
+        let mut tags = game_details::empty_tags();
+        game_details::set_tag(&mut tags, "White", "Me");
+        game_details::set_tag(&mut tags, "Result", "1-0");
+        app.set_game_tags(tags);
+        assert!(app.game_is_unsaved());
+        app.save_game_to_database(true);
+        assert!(run_until(&mut app, &ctx, |app| app.stored_id() == Some(1)));
+        assert!(!app.game_is_unsaved());
+        let stored = database::load_game(&path, 1).unwrap();
+        assert!(stored.contains("[White \"Me\"]") && stored.contains("1. e4 c5 1-0"));
+
+        // Load it, change it, and save it in its place.
+        app.perform_database_action(DbAction::LoadGame(1));
+        assert!(run_until(&mut app, &ctx, |app| app.loaded_pgn.is_some()
+            && app.game.cur_ply() == 0));
+        let first = app.game.tree().main_line()[0];
+        app.perform_move_list_action(MoveListAction::ToggleNag(first, 1));
+        app.save_game_to_database(true);
+        assert!(run_until(&mut app, &ctx, |app| !app.game_is_unsaved()));
+        assert!(database::load_game(&path, 1)
+            .unwrap()
+            .contains("1. e4 $1 c5"));
+        app.save_game_to_database(false);
+        assert!(run_until(&mut app, &ctx, |app| app.stored_id() == Some(2)));
+
+        // The explorer follows the board and sees the change.
+        app.settings.opening_explorer = true;
+        let answer = |app: &SiliconBoardApp| match app.explorer.result(app.game.zobrist()) {
+            Some(Ok(explored)) => Some(explored.total.games),
+            _ => None,
+        };
+        assert!(run_until(&mut app, &ctx, |app| answer(app) == Some(2)));
+        app.perform_database_action(DbAction::DeleteGame(2));
+        assert!(run_until(&mut app, &ctx, |app| answer(app) == Some(1)));
+        assert_eq!(app.stored_id(), None);
+        assert!(app.game_is_unsaved(), "it is on the board only");
+        assert_eq!(database::stats(&path).unwrap().games, 1);
+    }
+
     /// Run frames until `done` holds, or give up after 30 s.
     fn run_until(
         app: &mut SiliconBoardApp,
@@ -6384,6 +7456,221 @@ mod game_flow_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn ratings_event_and_date_are_read_from_the_headers() {
+        let info = |text: &str| {
+            let (tags, _) = pgn::scan_game_text(text);
+            PgnInfo::from_tags(&tags)
+        };
+        let full = info(
+            "[Event \"World Championship 28th\"]\n[Date \"1972.07.11\"]\n\
+             [White \"Spassky, Boris V\"]\n[Black \"Fischer, Robert James\"]\n\
+             [WhiteElo \"2660\"]\n[BlackElo \"2785\"]\n\n1. d4 Nf6 0-1\n",
+        )
+        .unwrap();
+        assert_eq!((full.white_elo, full.black_elo), (Some(2660), Some(2785)));
+        assert_eq!(full.player(PieceColor::White), Some("Spassky, Boris V"));
+        assert_eq!(full.event, "World Championship 28th");
+        assert_eq!(full.date, "1972.07.11");
+        // A placeholder is not a rating, and no headers are nothing to show.
+        let plain = info("[White \"A\"]\n[WhiteElo \"?\"]\n\n1. e4 *\n").unwrap();
+        assert_eq!(plain.white_elo, None);
+        assert_eq!(info("1. e4 *\n"), None);
+    }
+
+    /// Two games between the two test engines, decided by play or by the clock.
+    fn short_match(dir: &tempfile::TempDir, control: TimeControl) -> TournamentConfig {
+        let engine = crate::engine::test_engine_path();
+        TournamentConfig {
+            white: EngineSpec::from_path(engine.clone()),
+            black: EngineSpec::from_path(engine),
+            time_control: control,
+            games: 2,
+            hash_mb: 16,
+            pgn_path: dir.path().join("match.pgn"),
+            resign_move_count: 0,
+            draw_move_count: 0,
+            ..TournamentConfig::default()
+        }
+    }
+
+    #[test]
+    fn stepping_back_does_not_disturb_a_tournament_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        app.start_tournament(short_match(&dir, TimeControl::fischer(20_000, 100)));
+        assert!(run_until(&mut app, &ctx, |a| a.game.total_plies() >= 4));
+
+        app.game.undo();
+        app.hold_tournament_board();
+        assert!(app.shows_last_move(), "the board returns to the last move");
+        let before = app.game.total_plies();
+        assert!(
+            run_until(&mut app, &ctx, |a| a.game.total_plies() >= before + 4),
+            "both engines play on"
+        );
+    }
+
+    #[test]
+    fn a_game_goes_on_after_browsing_back_to_its_last_move() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        app.set_time_control(Some(TimeControl::fischer(20_000, 100)));
+        app.set_mode(GameMode::EngineVsEngine);
+        assert!(run_until(&mut app, &ctx, |a| a
+            .engines
+            .iter()
+            .flatten()
+            .all(|h| h.status() == AnalysisStatus::Ready)));
+        app.set_analysis(true);
+        assert!(run_until(&mut app, &ctx, |a| a.game.total_plies() >= 4));
+
+        app.game.undo();
+        let before = app.game.total_plies();
+        for _ in 0..30 {
+            app.logic_frame(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.game.total_plies(), before, "no move while browsing");
+        app.game.goto_end();
+        assert!(
+            run_until(&mut app, &ctx, |a| a.game.total_plies() >= before + 2),
+            "the engines go on without another Start"
+        );
+    }
+
+    #[test]
+    fn a_fixed_time_per_move_game_is_not_lost_on_the_first_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        app.start_tournament(short_match(&dir, TimeControl::fixed_per_move(100)));
+        assert!(
+            run_until(&mut app, &ctx, |a| a.game.total_plies() >= 12),
+            "the game stopped after {} plies: {:?}",
+            app.game.total_plies(),
+            app.result_text()
+        );
+    }
+
+    #[test]
+    fn navigation_keys_are_left_to_a_focused_text_field() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SiliconBoardApp::unloaded(runtime, ctx.clone());
+        app.game.apply_uci("e2e4").unwrap();
+        let mut field = "text".to_string();
+        let press_left = |app: &mut SiliconBoardApp, field: &mut String, focus: bool| {
+            // One frame to settle the focus, one with the key.
+            for events in [
+                Vec::new(),
+                vec![egui::Event::Key {
+                    key: Key::ArrowLeft,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    app.handle_navigation_keys(ui.ctx());
+                    let response = ui.text_edit_singleline(field);
+                    if focus {
+                        response.request_focus();
+                    } else {
+                        response.surrender_focus();
+                    }
+                });
+                output.textures_delta.clear();
+            }
+        };
+        press_left(&mut app, &mut field, true);
+        assert_eq!(app.game.cur_ply(), 1, "the text field keeps the key");
+        press_left(&mut app, &mut field, false);
+        assert_eq!(app.game.cur_ply(), 0, "without focus ← steps back");
+    }
+
+    #[test]
+    fn two_engines_with_one_name_have_their_own_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        app.start_tournament(short_match(&dir, TimeControl::fixed_per_move(20)));
+        assert!(run_until(&mut app, &ctx, |a| a.game.total_plies() >= 2));
+        let slots = app.tournament.as_ref().unwrap().engine_slots.clone();
+        let names: Vec<String> = slots
+            .iter()
+            .map(|slot| app.tournament_engine_name(*slot))
+            .collect();
+        assert_eq!(app.engine_name(0), app.engine_name(1));
+        assert_ne!(names[0], names[1]);
+
+        // White wins both games, and the engines change colours in between.
+        app.ending = Some(Ending::Resigned {
+            loser: PieceColor::Black,
+        });
+        app.finish_tournament_game();
+        let status = &app.tournament.as_ref().unwrap().status;
+        assert_eq!(status.wins.get(&names[0]), Some(&1));
+        assert_eq!(status.wins.get(&names[1]), None);
+        assert!(run_until(&mut app, &ctx, |a| a.game_started
+            && a.game.total_plies() >= 1));
+        app.ending = Some(Ending::Resigned {
+            loser: PieceColor::Black,
+        });
+        app.finish_tournament_game();
+        let status = &app.tournament.as_ref().unwrap().status;
+        assert_eq!(status.wins.get(&names[0]), Some(&1));
+        assert_eq!(status.wins.get(&names[1]), Some(&1));
+    }
+
+    #[test]
+    fn engine_options_return_to_their_value_after_a_tournament() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_with_two_engines();
+        assert!(run_until(&mut app, &ctx, |a| a
+            .engines
+            .iter()
+            .flatten()
+            .all(|h| h.status() == AnalysisStatus::Ready)));
+        app.engine_settings[0].insert("Hash".to_string(), "128".to_string());
+        app.start_tournament(short_match(&dir, TimeControl::fixed_per_move(20)));
+        assert!(run_until(&mut app, &ctx, |a| a.game.total_plies() >= 2));
+        for settings in &app.engine_settings[..2] {
+            assert_eq!(settings.get("Hash").unwrap(), "16");
+        }
+        app.stop_tournament();
+        assert_eq!(app.engine_settings[0].get("Hash").unwrap(), "128");
+        assert_eq!(app.engine_settings[1].get("Hash"), None);
+    }
+
+    #[test]
+    fn a_running_import_keeps_its_window() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SiliconBoardApp::unloaded(runtime, ctx.clone());
+        app.run_database_job("Importing games.pgn…");
+        for action in [MenuAction::NewDatabase, MenuAction::CloseDatabase] {
+            app.database.visible = false;
+            app.perform(action, &ctx);
+            assert!(app.database.job.is_some(), "the job can still be cancelled");
+            assert!(app.database.visible, "and the user sees where");
+        }
+        app.database.job = None;
+        app.perform(MenuAction::CloseDatabase, &ctx);
+        assert!(!app.database.visible);
     }
 
     /// A tournament session in a chosen phase, with a PGN file in `dir`. Used
@@ -6414,6 +7701,7 @@ mod game_flow_tests {
             },
             next_game_due: None,
             generation: 0,
+            replaced_options: Vec::new(),
         }
     }
 
@@ -7331,6 +8619,7 @@ mod game_flow_tests {
             },
             next_game_due: Some(Instant::now() + Duration::from_secs(1)),
             generation: 0,
+            replaced_options: Vec::new(),
         });
         app.tournament_tick(&ctx);
         assert!(
@@ -7522,11 +8811,6 @@ mod game_flow_tests {
             .build()
             .unwrap();
         let mut app = SiliconBoardApp::unloaded(runtime, egui::Context::default());
-        assert!(app.option_warning(0, "MultiPV", "1").is_none());
-        assert!(app
-            .option_warning(0, "MultiPV", "3")
-            .unwrap()
-            .contains("MultiPV 3"));
         assert!(app.option_warning(0, "Hash", "4096").is_none());
 
         let cores = std::thread::available_parallelism().map_or(usize::MAX, usize::from);
@@ -7556,11 +8840,10 @@ mod game_flow_tests {
             .build()
             .unwrap();
         let mut app = SiliconBoardApp::unloaded(runtime, egui::Context::default());
-        let import = pgn::parse_pgn_with_report(
-            "[White \"Karpov, Anatoly\"]\n[Black \"Kasparov, Garry\"]\n\n1. e4 e5 *\n",
-        )
-        .unwrap();
-        app.load_pgn_game("game.pgn", import, None);
+        let text = "[White \"Karpov, Anatoly\"]\n[Black \"Kasparov, Garry\"]\n\n1. e4 e5 *\n";
+        let import = pgn::parse_pgn_with_report(text).unwrap();
+        app.load_pgn_game("game.pgn", text, import, None);
+        assert_eq!(app.game_pgn(), text, "saving writes back what was loaded");
         let names: Vec<String> = app
             .player_bars()
             .iter()

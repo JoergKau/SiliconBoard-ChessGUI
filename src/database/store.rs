@@ -20,20 +20,22 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use rusqlite::Connection;
 
-use super::model::DatabaseInfo;
+use super::model::{DatabaseInfo, JobProgress};
+use super::upgrade;
 
 /// Schema version this build writes and understands.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Marker in front of a deflate-compressed `games.pgn` blob.
 ///
-/// Databases written before 1.4.2 hold the verbatim PGN bytes with no marker,
-/// so they keep working: [`decode_pgn`] only decompresses blobs that start
-/// with these four bytes.
+/// A text that deflate does not make smaller has no marker: [`decode_pgn`]
+/// only decompresses blobs that start with these four bytes.
 const COMPRESSED_PGN_MAGIC: &[u8; 4] = b"SBZ1";
 
 /// The schema, embedded so a release binary carries it.
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+/// The search indexes of `games`; safe to run on a file that has them.
+const INDEX_SQL: &str = include_str!("indexes.sql");
 
 /// Everything that can go wrong in the database layer.
 #[derive(Debug)]
@@ -66,8 +68,8 @@ pub enum DbError {
     },
     /// The Scid decoder refused the file or one of its games.
     Scid(String),
-    /// A position filter was used but the database has no position index.
-    NoPositionIndex,
+    /// A game cannot be stored, for this reason.
+    NotStored(String),
     /// A compressed `games.pgn` blob could not be decompressed.
     CorruptPgn(String),
 }
@@ -94,11 +96,7 @@ impl std::fmt::Display for DbError {
                 path.display()
             ),
             DbError::Scid(message) => write!(f, "Scid file: {message}"),
-            DbError::NoPositionIndex => write!(
-                f,
-                "This database has no position index, so the Position filter cannot match. \
-                 Use \"Rebuild position index\" on the database overview, or clear the Position field."
-            ),
+            DbError::NotStored(reason) => write!(f, "the game cannot be stored: {reason}"),
             DbError::CorruptPgn(message) => {
                 write!(f, "A stored game could not be decompressed: {message}")
             }
@@ -165,6 +163,7 @@ pub fn create(path: &Path, title: &str, description: &str) -> Result<DatabaseInf
     }
     let conn = connection(path)?;
     conn.execute_batch(SCHEMA_SQL)?;
+    create_indexes(&conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     let created_at = unix_now();
     let info = [
@@ -172,7 +171,6 @@ pub fn create(path: &Path, title: &str, description: &str) -> Result<DatabaseInf
         ("title", title.to_string()),
         ("description", description.to_string()),
         ("created_at", created_at.to_string()),
-        ("game_count", "0".to_string()),
     ];
     for (key, value) in info {
         set_info(&conn, key, &value)?;
@@ -183,6 +181,16 @@ pub fn create(path: &Path, title: &str, description: &str) -> Result<DatabaseInf
 
 /// Open an existing database and read its description.
 pub fn open(path: &Path) -> Result<DatabaseInfo, DbError> {
+    open_with_progress(path, &mut |_| {})
+}
+
+/// [`open`] for a file the user picked. A database from an older build is
+/// converted the first time, which takes a moment for a large one; `progress`
+/// follows that. See [`upgrade::run`].
+pub fn open_with_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(JobProgress),
+) -> Result<DatabaseInfo, DbError> {
     if !path.is_file() {
         return Err(DbError::Io {
             path: path.to_path_buf(),
@@ -196,7 +204,7 @@ pub fn open(path: &Path) -> Result<DatabaseInfo, DbError> {
             path: path.to_path_buf(),
         });
     }
-    let conn = connection(path)?;
+    let mut conn = connection(path)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(DbError::NewerSchema {
@@ -204,28 +212,53 @@ pub fn open(path: &Path) -> Result<DatabaseInfo, DbError> {
             supported: SCHEMA_VERSION,
         });
     }
-    if version < SCHEMA_VERSION {
+    if version < 1 {
         // No schema of ours, even if the file is valid SQLite.
         return Err(DbError::NotADatabase {
             path: path.to_path_buf(),
         });
     }
+    let prepared = upgrade::run(&mut conn, progress).and_then(|()| create_indexes(&conn));
+    if let Err(err) = prepared {
+        // The games are all readable without it, so this must not keep the
+        // user out of the database (a write-protected file, for example).
+        log::warn!("database: the file could not be upgraded: {err}");
+    }
     let title = get_info(&conn, "title").unwrap_or_default();
     let description = get_info(&conn, "description").unwrap_or_default();
-    let stored_count = get_info(&conn, "game_count")
-        .and_then(|text| text.parse::<u64>().ok())
-        .unwrap_or(0);
     let created_at = get_info(&conn, "created_at")
         .and_then(|text| text.parse::<i64>().ok())
         .unwrap_or(0);
-    let live_count: i64 = conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))?;
+    let game_count: i64 = conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))?;
     Ok(DatabaseInfo {
         path: path.to_path_buf(),
         title,
         description,
-        game_count: stored_count.max(live_count as u64),
+        game_count: game_count.max(0) as u64,
         created_at,
     })
+}
+
+/// Create the search indexes that are missing.
+pub fn create_indexes(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(INDEX_SQL)?;
+    Ok(())
+}
+
+/// Drop the search indexes. A large import writes faster without them and
+/// creates them again at its end.
+pub fn drop_indexes(conn: &Connection) -> Result<(), DbError> {
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'index' AND tbl_name = 'games' AND sql IS NOT NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for name in names {
+        conn.execute_batch(&format!("DROP INDEX \"{name}\""))?;
+    }
+    Ok(())
 }
 
 /// Read one `db_info` value.
@@ -248,11 +281,9 @@ pub fn set_info(conn: &Connection, key: &str, value: &str) -> Result<(), DbError
 
 /// Compress a game's PGN text for the `games.pgn` column.
 ///
-/// Chess PGN is repetitive, so deflate typically makes it three to five times
-/// smaller; with the position index off by default this keeps a database near
-/// or below the size of the source file. A game whose compressed form would
-/// not be smaller is stored verbatim, and [`decode_pgn`] tells the two apart
-/// from the marker.
+/// Only games that need their text are stored this way (see `codec.rs`). A
+/// game whose compressed form would not be smaller is stored verbatim, and
+/// [`decode_pgn`] tells the two apart from the marker.
 pub fn encode_pgn(text: &[u8]) -> Vec<u8> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
     if encoder.write_all(text).is_err() {
@@ -261,7 +292,9 @@ pub fn encode_pgn(text: &[u8]) -> Vec<u8> {
     let Ok(compressed) = encoder.finish() else {
         return text.to_vec();
     };
-    if compressed.len() + COMPRESSED_PGN_MAGIC.len() >= text.len() {
+    // A control character in front would look like one of the other forms.
+    let plain = text.first().is_none_or(|first| *first >= b' ');
+    if plain && compressed.len() + COMPRESSED_PGN_MAGIC.len() >= text.len() {
         return text.to_vec();
     }
     let mut stored = Vec::with_capacity(COMPRESSED_PGN_MAGIC.len() + compressed.len());
@@ -272,7 +305,7 @@ pub fn encode_pgn(text: &[u8]) -> Vec<u8> {
 
 /// The PGN text of a `games.pgn` blob, decompressed when needed.
 ///
-/// Rows written before 1.4.2 have no marker and are returned as-is.
+/// Blobs without the marker are returned as they are.
 pub fn decode_pgn(stored: &[u8]) -> Result<Vec<u8>, DbError> {
     let Some(compressed) = stored.strip_prefix(COMPRESSED_PGN_MAGIC) else {
         return Ok(stored.to_vec());
@@ -337,6 +370,27 @@ mod tests {
             Err(DbError::AlreadyExists { .. }) => {}
             other => panic!("expected AlreadyExists, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn opening_restores_the_indexes_an_interrupted_import_left_out() {
+        let (_dir, path) = temp_db();
+        create(&path, "T", "").unwrap();
+        let indexes = || -> i64 {
+            Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'games'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let complete = indexes();
+        drop_indexes(&connection(&path).unwrap()).unwrap();
+        assert_eq!(indexes(), 0);
+        open(&path).unwrap();
+        assert_eq!(indexes(), complete);
     }
 
     #[test]

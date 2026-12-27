@@ -33,7 +33,7 @@ pub mod registry;
 pub mod uci_parser;
 pub mod watchdog;
 
-pub use analysis::{AnalysisStatus, SearchGoal};
+pub use analysis::{AnalysisStatus, SearchGoal, SearchPosition, MULTI_PV};
 pub use host::{EngineHost, EngineView};
 pub use protocol::{EngineCommand, EngineError, EngineEvent, Score};
 
@@ -44,6 +44,7 @@ use protocol::EngineStats;
 use uci_parser::{parse_line, HandshakeAccumulator, UciParseError};
 use watchdog::{Timing, Watchdog, WatchdogAction};
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,7 +101,7 @@ pub struct EngineProcess {
     /// in it as lines arrive, and the monitor task checks it on its own clock,
     /// so a hidden window cannot stop the checks.
     watchdog: Arc<Mutex<Watchdog>>,
-    /// The pending principal `info` statistics (see [`InfoSlot`]).
+    /// The pending `info` statistics (see [`InfoSlot`]).
     info: InfoSlot,
     /// Stderr lines and the exit status, for a failure report.
     diagnostics: Arc<Mutex<Diagnostics>>,
@@ -115,13 +116,17 @@ struct ReaderShared {
     info: InfoSlot,
 }
 
-/// Principal `info` statistics waiting for the host, merged in arrival order.
-/// Only one entry is kept, so a fast engine cannot grow the queue.
-pub type InfoSlot = Arc<Mutex<Option<EngineStats>>>;
+/// The most lines of a MultiPV search the app shows.
+pub const MAX_LINES: u32 = 5;
 
-/// `true` for an `info` line of a MultiPV line other than the first. The UI
-/// never shows those lines, so they are not parsed.
-fn is_secondary_info(line: &str) -> bool {
+/// `info` statistics waiting for the host, by MultiPV line and merged in
+/// arrival order. There is one entry per line, so a fast engine cannot grow
+/// the queue.
+pub type InfoSlot = Arc<Mutex<BTreeMap<u32, EngineStats>>>;
+
+/// `true` for an `info` line of a MultiPV line that is never shown, so it is
+/// not parsed.
+fn is_surplus_info(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("info ") else {
         return false;
     };
@@ -131,7 +136,7 @@ fn is_secondary_info(line: &str) -> bool {
             return tokens
                 .next()
                 .and_then(|number| number.parse::<u32>().ok())
-                .is_some_and(|number| number > 1);
+                .is_some_and(|number| number > MAX_LINES);
         }
     }
     false
@@ -314,7 +319,7 @@ impl EngineProcess {
         let (line_tx, line_rx) = mpsc::unbounded_channel::<ParsedUciLine>();
         let exited = Arc::new(AtomicBool::new(false));
         let watchdog = Arc::new(Mutex::new(Watchdog::default()));
-        let info: InfoSlot = Arc::new(Mutex::new(None));
+        let info = InfoSlot::default();
         let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
 
         // ── Writer task ──
@@ -404,7 +409,7 @@ impl EngineProcess {
             .summary()
     }
 
-    /// The pending principal `info` statistics, merged since the host last took them.
+    /// The pending `info` statistics, merged since the host last took them.
     pub fn info_slot(&self) -> InfoSlot {
         Arc::clone(&self.info)
     }
@@ -528,7 +533,7 @@ async fn run_reader(
     let mut acc = HandshakeAccumulator::new();
     // The statistics the card shows, merged as the lines arrive. A line only
     // wakes the window when one of these changes.
-    let mut shown = EngineStats::default();
+    let mut shown: BTreeMap<u32, EngineStats> = BTreeMap::new();
     loop {
         raw.clear();
         match reader.read_until(b'\n', &mut raw).await {
@@ -538,7 +543,7 @@ async fn run_reader(
                 // rather than treating the whole engine as dead.
                 let text = String::from_utf8_lossy(&raw);
                 let trimmed = text.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() || is_secondary_info(trimmed) {
+                if trimmed.is_empty() || is_surplus_info(trimmed) {
                     continue;
                 }
                 log::trace!("{} -> {}", binary.display(), trimmed);
@@ -572,9 +577,10 @@ async fn run_reader(
                 // and the rest always wake; noise does not wake at all.
                 let wake_now: Option<bool> = match &message {
                     ParsedUciLine::Event(EngineEvent::Info(stats)) => {
-                        let before = shown_values(&shown);
+                        let shown = shown.entry(stats.multipv.unwrap_or(1)).or_default();
+                        let before = shown_values(shown);
                         shown.merge(stats);
-                        (shown_values(&shown) != before).then_some(false)
+                        (shown_values(shown) != before).then_some(false)
                     }
                     ParsedUciLine::Event(_) => Some(true),
                     ParsedUciLine::Unknown(_) | ParsedUciLine::ParseError { .. } => None,
@@ -586,16 +592,15 @@ async fn run_reader(
                 }
                 match message {
                     ParsedUciLine::Event(EngineEvent::Info(stats)) => {
-                        // `info` lines are merged into one pending entry, which
-                        // the host takes before its queue. A search that prints
-                        // faster than the window draws no longer piles up
-                        //. Merging is what the host would do anyway.
-                        let mut pending =
-                            info.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match pending.as_mut() {
-                            Some(entry) => entry.merge(&stats),
-                            None => *pending = Some(stats),
-                        }
+                        // `info` lines are merged into one pending entry per
+                        // line, which the host takes before its queue. A search
+                        // that prints faster than the window draws no longer
+                        // piles up. Merging is what the host would do anyway.
+                        info.lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .entry(stats.multipv.unwrap_or(1))
+                            .or_default()
+                            .merge(&stats);
                     }
                     ParsedUciLine::Event(event) => {
                         // Search-boundary events (`bestmove`, `readyok`,
@@ -1274,19 +1279,19 @@ mod tests {
     }
 
     #[test]
-    fn only_secondary_multipv_info_lines_are_skipped() {
-        assert!(is_secondary_info(
-            "info depth 9 multipv 2 score cp -12 pv e2e4"
+    fn only_info_lines_beyond_the_shown_ones_are_skipped() {
+        assert!(is_surplus_info(
+            "info depth 9 multipv 6 score cp -12 pv e2e4"
         ));
-        assert!(!is_secondary_info(
-            "info depth 9 multipv 1 score cp 12 pv e2e4"
+        assert!(!is_surplus_info(
+            "info depth 9 multipv 5 score cp 12 pv e2e4"
         ));
         assert!(
-            !is_secondary_info("info depth 9 score cp 12 pv e2e4"),
+            !is_surplus_info("info depth 9 score cp 12 pv e2e4"),
             "no MultiPV means line 1"
         );
         assert!(
-            !is_secondary_info("bestmove multipv 2"),
+            !is_surplus_info("bestmove multipv 9"),
             "only `info` lines are considered"
         );
     }
@@ -1338,7 +1343,8 @@ mod tests {
 
         let engine = EngineProcess::spawn(&wrapper).await.unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !engine.has_exited() && std::time::Instant::now() < deadline {
+        // The output ends a moment before the exit status is known.
+        while !engine.diagnosis().contains("exit status") && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let report = engine.diagnosis();

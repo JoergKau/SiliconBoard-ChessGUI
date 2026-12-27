@@ -20,23 +20,24 @@
 //!
 //! # History model
 //!
-//! [`GameState`] keeps an immutable starting `Chess` and a `Vec<Ply>` of
-//! recorded moves plus the position *after* each move, so:
-//! * `position()` is **O(1)** (just an Rc clone of the right entry);
-//! * navigating back/forward through the move list is just an integer
-//!   decrement/increment on `cur_ply`, with stale tail-plies truncated
-//!   when the user deviates from a previously-browsed line.
+//! The moves are kept in a [`GameTree`] with the position *after* each move,
+//! so showing any of them costs nothing. What the rest of the app calls the
+//! *history* is the line on display: the moves that lead to the cursor and the
+//! ones that follow it. Without variations that is the game itself.
 //!
-//! This shape was chosen over a "single live `Chess` + replay" model so the
-//! PGN panel can paint faster than `O(ply)` per click.
+//! A move played at an earlier position starts a variation there and nothing
+//! is lost. Stepping back out of a variation shows the line it left again.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shakmaty::{
     san::SanPlus, zobrist::Zobrist64, Board, CastlingMode, Chess, Color, EnPassantMode, File,
     FromSetup, Move, Position, Role, Square,
 };
 
+use crate::chess::annotation;
+use crate::chess::game_tree::{GameTree, NodeId, TreeItem};
 use crate::chess::opening_book::PolyglotBook;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -147,11 +148,9 @@ pub struct Ply {
     pub after: Chess,
 }
 
-/// A comment read from a PGN file, kept for the move list.
-///
-/// `ply` counts the half-moves played before the comment, so `0` is a note
-/// before the first move and `n` follows the n-th half-move. Comments from
-/// variations are not kept; the app shows the mainline only.
+/// A comment of the main line, for tests: `ply` counts the half-moves played
+/// before it.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameComment {
     /// Half-moves played before this comment.
@@ -164,35 +163,42 @@ pub struct GameComment {
 // GameState
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Full game state: starting position + move history + navigation cursor.
-///
-/// Cloning is cheap (`Chess` is internally Rc-shared) — we keep the struct
-/// public so the eval panel can take a snapshot for analysis.
+/// Full game state: starting position, moves with their variations, and the
+/// cursor.
 #[derive(Clone, Debug)]
 pub struct GameState {
+    /// Tells games apart. A copy is the same game.
+    id: u64,
     /// Starting position (immutable, retained so we can navigate back to
     /// exactly the same position even after multiple games).
     start: Chess,
-    /// Move history. Only the prefix `[..=cur_ply]` is currently active;
-    /// the tail is reserved for any "redo" we have room to perform.
+    /// Every move, with variations and annotations.
+    tree: GameTree,
+    /// The line on display: the moves up to the cursor, then the ones that
+    /// continue from there.
+    line: Vec<NodeId>,
+    /// The moves of `line`.
     history: Vec<Ply>,
     /// Cursor into `history`. 0 = no moves played yet; equal to
     /// `history.len()` = at the latest position.
     cur_ply: usize,
-    /// Bumped whenever the recorded history changes, so derived views (the PGN
+    /// Bumped whenever a move or an annotation changes, so derived views (the
     /// move list) can cache their result.
     revision: u64,
-    /// The FEN of the displayed position, with the revision and cursor it was
+    /// The FEN of the displayed position, with the revision and move it was
     /// made for. Formatting it clones the position, and the UI asks several
     /// times per frame.
-    fen_memo: RefCell<Option<(u64, usize, String)>>,
+    fen_memo: RefCell<Option<(PositionId, String)>>,
     /// Whether the displayed position is a threefold repetition, with the
-    /// revision and cursor it was counted for.
-    repetition_memo: RefCell<Option<(u64, usize, bool)>>,
-    /// Comments read from a PGN, shown in the move list after the move they
-    /// follow. Empty for a game played in the app or typed in by hand.
-    comments: Vec<GameComment>,
+    /// revision and move it was counted for.
+    repetition_memo: RefCell<Option<(PositionId, bool)>>,
 }
+
+/// Identifies the displayed position: the game, its revision and the last move.
+pub type PositionId = (u64, u64, Option<NodeId>);
+
+/// The number of the next game.
+static NEXT_GAME: AtomicU64 = AtomicU64::new(1);
 
 impl Default for GameState {
     fn default() -> Self {
@@ -212,13 +218,15 @@ impl GameState {
     /// so that finished games can be inspected.
     pub fn from_position(start: Chess) -> Self {
         Self {
+            id: NEXT_GAME.fetch_add(1, Ordering::Relaxed),
             start,
+            tree: GameTree::default(),
+            line: Vec::new(),
             history: Vec::new(),
             cur_ply: 0,
             revision: 0,
             fen_memo: RefCell::new(None),
             repetition_memo: RefCell::new(None),
-            comments: Vec::new(),
         }
     }
 
@@ -274,8 +282,7 @@ impl GameState {
         self.start.clone()
     }
 
-    /// Total number of plies currently cached in history (those ≤ `cur_ply`
-    /// plus any "redo tail").
+    /// Number of plies in the line on display, before and after the cursor.
     pub fn total_plies(&self) -> usize {
         self.history.len()
     }
@@ -286,16 +293,214 @@ impl GameState {
         self.revision
     }
 
-    /// Comments read from a PGN, in game order. The move list shows each one
-    /// after the move it follows.
-    pub fn comments(&self) -> &[GameComment] {
-        &self.comments
+    /// The number that tells this game from any other one.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
-    /// Attach the comments of a PGN import. The importer calls this once; a
-    /// game played in the app keeps no comments.
-    pub fn set_comments(&mut self, comments: Vec<GameComment>) {
-        self.comments = comments;
+    /// Identifies the displayed position, for caches.
+    pub fn position_id(&self) -> PositionId {
+        (self.id, self.revision, self.current_node())
+    }
+
+    // ── The move tree ───────────────────────────────────────────────────
+
+    /// The moves with their variations and annotations.
+    pub fn tree(&self) -> &GameTree {
+        &self.tree
+    }
+
+    /// The move that led to the displayed position.
+    pub fn current_node(&self) -> Option<NodeId> {
+        self.cur_ply.checked_sub(1).map(|index| self.line[index])
+    }
+
+    /// The whole game in the order PGN writes it.
+    pub fn items(&self) -> Vec<TreeItem> {
+        self.tree.items(&self.start)
+    }
+
+    /// The position after a move, or the first one for `None`.
+    pub fn position_after(&self, node: Option<NodeId>) -> &Chess {
+        node.map_or(&self.start, |id| &self.tree.node(id).ply.after)
+    }
+
+    /// Whether the displayed position belongs to the game itself and not to a
+    /// variation.
+    #[cfg(test)]
+    pub fn on_main_line(&self) -> bool {
+        self.current_node().is_none_or(|id| self.tree.is_main(id))
+    }
+
+    /// Show the position after `node`, or the first one for `None`.
+    pub fn goto_node(&mut self, node: Option<NodeId>) {
+        if node.is_some_and(|id| !self.tree.contains(id)) {
+            return;
+        }
+        let path = self.tree.path(node);
+        self.cur_ply = path.len();
+        self.line = path;
+        self.history = self
+            .line
+            .iter()
+            .map(|id| self.tree.node(*id).ply.clone())
+            .collect();
+        self.follow_line();
+    }
+
+    /// Make the part of the displayed line after the cursor the one that
+    /// continues from there.
+    fn follow_line(&mut self) {
+        let mut ply = self.cur_ply;
+        let mut at = self.current_node();
+        while let Some(next) = self.tree.next(at) {
+            if self.line.get(ply) != Some(&next) {
+                self.line.truncate(ply);
+                self.history.truncate(ply);
+                self.line.push(next);
+                self.history.push(self.tree.node(next).ply.clone());
+            }
+            at = Some(next);
+            ply += 1;
+        }
+        self.line.truncate(ply);
+        self.history.truncate(ply);
+    }
+
+    /// Note that a move or an annotation has changed.
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Add a legal move after `parent` without moving the cursor. For reading
+    /// a game: unlike [`Self::apply_move`] it does not look for the same move.
+    pub(crate) fn add_move(&mut self, parent: Option<NodeId>, m: Move) -> NodeId {
+        let mut after = self.position_after(parent).clone();
+        let san = SanPlus::from_move_and_play_unchecked(&mut after, m);
+        self.touch();
+        self.tree.add(
+            parent,
+            Ply {
+                move_: m,
+                san,
+                after,
+            },
+        )
+    }
+
+    /// Add a line of UCI moves after `parent`. Moves that are there already
+    /// are not added again, and the line ends at the first illegal one.
+    /// Returns its first move.
+    pub fn add_line(&mut self, parent: Option<NodeId>, uci_moves: &[String]) -> Option<NodeId> {
+        let mut at = parent;
+        let mut first = None;
+        for text in uci_moves {
+            let position = self.position_after(at);
+            let Some(m) = text
+                .parse::<shakmaty::uci::UciMove>()
+                .ok()
+                .and_then(|uci| uci.to_move(position).ok())
+            else {
+                break;
+            };
+            let node = match self.reply(at, m) {
+                Some(known) => known,
+                None => self.add_move(at, m),
+            };
+            first = first.or(Some(node));
+            at = Some(node);
+        }
+        self.follow_line();
+        first
+    }
+
+    /// The reply `m` to `parent`, when the game has it.
+    fn reply(&self, parent: Option<NodeId>, m: Move) -> Option<NodeId> {
+        self.tree
+            .children(parent)
+            .iter()
+            .copied()
+            .find(|id| self.tree.node(*id).ply.move_ == m)
+    }
+
+    /// Change the annotations of the game. The moves must stay as they are.
+    pub fn annotate(&mut self, change: impl FnOnce(&mut GameTree)) {
+        change(&mut self.tree);
+        self.touch();
+    }
+
+    /// Set the mark `nag` on a move, or take it away when the move has it. It
+    /// replaces another mark of its kind.
+    pub fn toggle_nag(&mut self, node: NodeId, nag: u8) {
+        self.annotate(|tree| {
+            let nags = &mut tree.node_mut(node).nags;
+            if nags.contains(&nag) {
+                nags.retain(|other| *other != nag);
+            } else {
+                nags.retain(|other| !annotation::excludes(nag, *other));
+                nags.push(nag);
+            }
+        });
+    }
+
+    /// Delete a move and everything after it. The board steps back when it
+    /// shows one of these moves. Returns how many moves of its line went.
+    pub fn delete_from(&mut self, node: NodeId) -> usize {
+        if !self.tree.contains(node) {
+            return 0;
+        }
+        let deleted = std::iter::successors(Some(node), |id| self.tree.next(Some(*id))).count();
+        let shown = self.line[..self.cur_ply].contains(&node);
+        let parent = self.tree.node(node).parent;
+        self.tree.remove(node);
+        self.touch();
+        if shown {
+            self.goto_node(parent);
+        } else {
+            self.follow_line();
+        }
+        deleted
+    }
+
+    /// Go back to an earlier copy of this game. It counts as a new change.
+    pub fn restore(&mut self, copy: GameState) {
+        let revision = self.revision;
+        *self = copy;
+        self.revision = revision;
+        self.touch();
+    }
+
+    /// Move the variation around `node` one place up, or with `to_main` make
+    /// its line the game itself. `false` when nothing changes.
+    pub fn promote(&mut self, node: NodeId, to_main: bool) -> bool {
+        let changed = if to_main {
+            self.tree.make_main(node)
+        } else {
+            self.tree.promote(node)
+        };
+        if changed {
+            self.touch();
+            self.goto_node(self.current_node());
+        }
+        changed
+    }
+
+    /// The comments of the main line.
+    #[cfg(test)]
+    pub fn comments(&self) -> Vec<GameComment> {
+        std::iter::once(None)
+            .chain(self.tree.main_line().into_iter().map(Some))
+            .enumerate()
+            .flat_map(|(ply, node)| {
+                self.tree
+                    .comments(node)
+                    .iter()
+                    .map(move |text| GameComment {
+                        ply,
+                        text: text.clone(),
+                    })
+            })
+            .collect()
     }
 
     /// Slice of recorded plies that are currently considered played,
@@ -304,17 +509,31 @@ impl GameState {
         &self.history[..self.cur_ply]
     }
 
-    /// The whole recorded game, including plies after the cursor. Used for the
-    /// move list and for saving, so browsing never shortens the game.
+    /// The moves up to the cursor in UCI notation, played from
+    /// [`Self::start_position`]. Engines need them to see repetitions.
+    pub fn uci_history(&self) -> Vec<String> {
+        self.active_history()
+            .iter()
+            .map(|ply| {
+                shakmaty::uci::UciMove::from_move(ply.move_, CastlingMode::Standard).to_string()
+            })
+            .collect()
+    }
+
+    /// The FEN the recorded moves start from.
+    pub fn start_fen(&self) -> String {
+        shakmaty::fen::Fen::from_position(&self.start, EnPassantMode::Legal).to_string()
+    }
+
+    /// The whole line on display, including plies after the cursor.
     pub fn history(&self) -> &[Ply] {
         &self.history
     }
 
-    /// The position at the end of the recorded game (not the cursor).
+    /// The position at the end of the game itself, whatever is on display.
     pub fn final_position(&self) -> Chess {
-        self.history
-            .last()
-            .map_or_else(|| self.start.clone(), |ply| ply.after.clone())
+        let last = self.tree.main_line().last().copied();
+        self.position_after(last).clone()
     }
 
     /// Whose turn it is.
@@ -339,15 +558,15 @@ impl GameState {
 
     /// Current FEN. Kept until the history or the cursor changes.
     pub fn fen(&self) -> String {
-        let key = (self.revision, self.cur_ply);
-        if let Some((revision, ply, fen)) = self.fen_memo.borrow().as_ref() {
-            if (*revision, *ply) == key {
+        let key = self.position_id();
+        if let Some((memo, fen)) = self.fen_memo.borrow().as_ref() {
+            if *memo == key {
                 return fen.clone();
             }
         }
         let fen =
             shakmaty::fen::Fen::from_position(&self.position(), EnPassantMode::Legal).to_string();
-        *self.fen_memo.borrow_mut() = Some((key.0, key.1, fen.clone()));
+        *self.fen_memo.borrow_mut() = Some((key, fen.clone()));
         fen
     }
 
@@ -389,14 +608,14 @@ impl GameState {
     /// position counts once at the start of a game (or at the FEN it began
     /// from), so two returns are enough to make the third occurrence.
     pub fn is_threefold_repetition(&self) -> bool {
-        let key = (self.revision, self.cur_ply);
-        if let Some((revision, ply, repeated)) = *self.repetition_memo.borrow() {
-            if (revision, ply) == key {
+        let key = self.position_id();
+        if let Some((memo, repeated)) = *self.repetition_memo.borrow() {
+            if memo == key {
                 return repeated;
             }
         }
         let repeated = self.repetition_count_at(self.cur_ply) >= 3;
-        *self.repetition_memo.borrow_mut() = Some((key.0, key.1, repeated));
+        *self.repetition_memo.borrow_mut() = Some((key, repeated));
         repeated
     }
 
@@ -452,25 +671,27 @@ impl GameState {
             .collect()
     }
 
-    /// Apply a fully-formed [`Move`].
+    /// Play a move in the displayed position and show the result.
     ///
-    /// Returns `Ok(())` and advances `cur_ply` on success, `Err(MoveError)`
-    /// if the move is not legal in the displayed position.
+    /// When the game goes on differently from here the move starts a
+    /// variation. A move that is there already is only shown.
     pub fn apply_move(&mut self, m: Move) -> Result<(), MoveError> {
-        let pos = self.position();
         if !self.is_legal(m) {
             return Err(MoveError::IllegalMove);
         }
-        // `from_move_and_play_unchecked` would mutate `pos`; keep the
-        // computed SAN around even though we have to compute it via clones.
-        let san = SanPlus::from_move(pos.clone(), m);
-        let mut next = pos;
-        next.play_unchecked(m);
-        self.append_ply(Ply {
-            move_: m,
-            san,
-            after: next,
-        });
+        let parent = self.current_node();
+        let node = match self.reply(parent, m) {
+            Some(known) => known,
+            None => self.add_move(parent, m),
+        };
+        if self.line.get(self.cur_ply) != Some(&node) {
+            self.line.truncate(self.cur_ply);
+            self.history.truncate(self.cur_ply);
+            self.line.push(node);
+            self.history.push(self.tree.node(node).ply.clone());
+        }
+        self.cur_ply += 1;
+        self.follow_line();
         Ok(())
     }
 
@@ -545,18 +766,18 @@ impl GameState {
 
     // ── Navigation ───────────────────────────────────────────────────────
 
-    /// Undo the most recent played move. Returns `true` if a ply was
-    /// removed, `false` if we were already at the start of the game.
+    /// Step back by one move. Returns `false` if we were already at the start
+    /// of the game.
     pub fn undo(&mut self) -> bool {
         if self.cur_ply == 0 {
             return false;
         }
-        self.cur_ply -= 1;
+        self.goto_ply(self.cur_ply - 1);
         true
     }
 
-    /// Redo the previously-undone move. Returns `true` if the cursor
-    /// advanced, `false` if we were already at the latest ply.
+    /// Step forward by one move. Returns `true` if the cursor advanced,
+    /// `false` if we were already at the latest ply.
     pub fn redo(&mut self) -> bool {
         if self.cur_ply == self.history.len() {
             return false;
@@ -565,60 +786,28 @@ impl GameState {
         true
     }
 
-    /// Jump to an absolute ply index. Out-of-range values are clamped.
+    /// Jump to an absolute ply index of the line on display. Out-of-range
+    /// values are clamped. A jump back to a move before the variation on
+    /// display leaves that variation.
     pub fn goto_ply(&mut self, ply: usize) {
+        let back = ply < self.cur_ply;
         self.cur_ply = ply.min(self.history.len());
+        if back {
+            self.follow_line();
+        }
     }
 
     /// Jump to the start of the game (cur_ply = 0).
     pub fn goto_start(&mut self) {
-        self.cur_ply = 0;
+        self.goto_ply(0);
     }
 
-    /// Jump to the latest known ply.
+    /// Jump to the end of the line on display.
     pub fn goto_end(&mut self) {
         self.cur_ply = self.history.len();
     }
 
-    // ── PGN serialisation ────────────────────────────────────────────────
-
-    /// Render the full played portion of the game as an iterable stream of
-    /// `(move_number, white_san, black_san)` triples. White moves are
-    /// always `Some`; black moves are `Some` only when the game has
-    /// progressed past that half-move.
-    pub fn pgn_lines(&self) -> Vec<MoveLine> {
-        let start = self.start_position();
-        let first_is_black = start.turn() == Color::Black;
-        let first_number = start.fullmoves().get();
-        let mut lines: Vec<MoveLine> = Vec::new();
-        for (i, ply) in self.history().iter().enumerate() {
-            let entry = MoveEntry {
-                ply: i + 1,
-                san: ply.san.to_string(),
-            };
-            let number = first_number + ((i + usize::from(first_is_black)) / 2) as u32;
-            let is_white = (i % 2 == 0) != first_is_black;
-            if is_white {
-                lines.push(MoveLine {
-                    number,
-                    white: Some(entry),
-                    black: None,
-                });
-            } else {
-                match lines.last_mut() {
-                    Some(line) if line.number == number && line.black.is_none() => {
-                        line.black = Some(entry);
-                    }
-                    _ => lines.push(MoveLine {
-                        number,
-                        white: None,
-                        black: Some(entry),
-                    }),
-                }
-            }
-        }
-        lines
-    }
+    // ── Engine lines ────────────────────────────────────────────────────
 
     /// Convert a line of UCI moves (e.g. an engine principal variation) into
     /// SAN, starting from the displayed position. Conversion stops at the
@@ -668,9 +857,7 @@ impl GameState {
     /// expect the FEN, while the Phase-2 PolyGlot reader expects this
     /// hash for O(log N) book lookup.
     pub fn zobrist(&self) -> u64 {
-        self.position()
-            .zobrist_hash::<Zobrist64>(EnPassantMode::Legal)
-            .0
+        position_key(&self.position())
     }
 
     /// Move the cursor to the first half-move after which the game has the
@@ -681,8 +868,8 @@ impl GameState {
     /// — and leaves the cursor at the start — when the key does not occur
     /// (for example a game whose stored PGN differs from the indexed text).
     pub fn goto_position_key(&mut self, key: u64) -> Option<usize> {
-        let total = self.total_plies();
-        for ply in 0..=total {
+        self.goto_start();
+        for ply in 0..=self.total_plies() {
             self.goto_ply(ply);
             if self.zobrist() == key {
                 return Some(ply);
@@ -691,37 +878,6 @@ impl GameState {
         self.goto_ply(0);
         None
     }
-
-    // ── Internal ─────────────────────────────────────────────────────────
-
-    /// Append a new ply at `cur_ply`, discarding any redo tail.
-    fn append_ply(&mut self, ply: Ply) {
-        self.history.truncate(self.cur_ply);
-        self.history.push(ply);
-        self.cur_ply = self.history.len();
-        self.revision = self.revision.wrapping_add(1);
-    }
-}
-
-/// One played move in the move list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MoveEntry {
-    /// Cursor value that shows this move as played (1-based half-move count).
-    pub ply: usize,
-    /// The move in SAN, with its check or mate suffix.
-    pub san: String,
-}
-
-/// One line of the move list: a move number with its White and Black moves.
-/// A game that starts with Black to move begins with a line that has no White move.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MoveLine {
-    /// Full-move number as printed in the game (starts from the FEN's number).
-    pub number: u32,
-    /// White's move, if this line has one.
-    pub white: Option<MoveEntry>,
-    /// Black's move, if this line has one.
-    pub black: Option<MoveEntry>,
 }
 
 /// The square a player clicks to play `m`. Equal to [`Move::to`] except for
@@ -902,6 +1058,11 @@ impl std::error::Error for MoveError {}
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// PolyGlot Zobrist hash of a position; see [`GameState::zobrist`].
+pub fn position_key(position: &Chess) -> u64 {
+    position.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
+}
 
 #[cfg(test)]
 mod tests {
@@ -1429,73 +1590,6 @@ mod tests {
     }
 
     #[test]
-    fn move_list_lines_follow_the_start_position() {
-        let mut g = GameState::new();
-        g.play_squares(sq("e2"), sq("e4"), None).unwrap();
-        g.play_squares(sq("e7"), sq("e5"), None).unwrap();
-        let lines = g.pgn_lines();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].number, 1);
-        assert_eq!(
-            lines[0].white.as_ref().map(|m| (m.ply, m.san.as_str())),
-            Some((1, "e4"))
-        );
-        assert_eq!(
-            lines[0].black.as_ref().map(|m| (m.ply, m.san.as_str())),
-            Some((2, "e5"))
-        );
-    }
-
-    #[test]
-    fn move_list_starting_with_black_to_move_numbers_from_the_fen() {
-        // Black to move at move 12: the first line has no White move, and
-        // the numbering continues from the FEN.
-        let mut g =
-            GameState::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 12")
-                .unwrap();
-        g.play_squares(sq("c7"), sq("c5"), None).unwrap();
-        g.play_squares(sq("g1"), sq("f3"), None).unwrap();
-        let lines = g.pgn_lines();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].number, 12);
-        assert!(lines[0].white.is_none());
-        assert_eq!(
-            lines[0].black.as_ref().map(|m| (m.ply, m.san.as_str())),
-            Some((1, "c5"))
-        );
-        assert_eq!(lines[1].number, 13);
-        assert_eq!(
-            lines[1].white.as_ref().map(|m| (m.ply, m.san.as_str())),
-            Some((2, "Nf3"))
-        );
-        assert!(lines[1].black.is_none());
-    }
-
-    #[test]
-    fn move_list_keeps_moves_after_the_cursor() {
-        let mut g = GameState::new();
-        for (from, to) in [
-            ("e2", "e4"),
-            ("e7", "e5"),
-            ("g1", "f3"),
-            ("b8", "c6"),
-            ("f1", "b5"),
-        ] {
-            g.play_squares(sq(from), sq(to), None).unwrap();
-        }
-        g.goto_ply(2);
-        let lines = g.pgn_lines();
-        assert_eq!(lines.len(), 3, "every move stays listed while browsing");
-        assert_eq!(lines[2].white.as_ref().map(|m| m.ply), Some(5));
-        assert_eq!(g.cur_ply(), 2, "listing must not move the cursor");
-    }
-}
-
-#[cfg(test)]
-mod memo_tests {
-    use super::*;
-
-    #[test]
     fn the_remembered_fen_follows_the_cursor_and_new_moves() {
         let mut game = GameState::new();
         let start = game.fen();
@@ -1521,5 +1615,138 @@ mod memo_tests {
         .unwrap();
         assert_ne!(game.fen(), after, "a new move replaces the remembered text");
         assert!(!game.is_threefold_repetition());
+    }
+
+    /// The game text in short: moves, numbers, comments and brackets.
+    fn written(game: &GameState) -> String {
+        let words: Vec<String> = game
+            .items()
+            .into_iter()
+            .map(|item| match item {
+                TreeItem::Move { node, number, .. } => {
+                    let san = &game.tree().node(node).ply.san;
+                    number.map_or(san.to_string(), |number| format!("{number}{san}"))
+                }
+                TreeItem::Comment { text, .. } => format!("{{{text}}}"),
+                TreeItem::Open { .. } => "(".to_string(),
+                TreeItem::Close { .. } => ")".to_string(),
+            })
+            .collect();
+        words.join(" ")
+    }
+
+    fn play(game: &mut GameState, moves: &[&str]) {
+        for uci in moves {
+            game.apply_uci(uci).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_move_at_an_earlier_position_starts_a_variation() {
+        let mut game = GameState::new();
+        play(&mut game, &["e2e4", "e7e5", "g1f3", "b8c6"]);
+        game.goto_ply(1);
+        play(&mut game, &["c7c5", "g1f3"]);
+        assert_eq!(written(&game), "1.e4 e5 ( 1...c5 2.Nf3 ) 2.Nf3 Nc6");
+        assert!(!game.on_main_line());
+        assert_eq!(game.total_plies(), 3, "the variation is on display");
+        assert_eq!(game.final_position().fullmoves().get(), 3);
+
+        // The game goes on where the variation left it.
+        game.undo();
+        assert!(!game.on_main_line());
+        game.undo();
+        assert!(game.on_main_line());
+        assert_eq!(game.total_plies(), 4);
+        game.goto_end();
+        assert_eq!(game.last_move().unwrap().1, sq("c6"));
+
+        // A known move is not added twice.
+        game.goto_ply(1);
+        let revision = game.revision();
+        play(&mut game, &["c7c5"]);
+        assert_eq!(game.revision(), revision);
+        assert_eq!(game.total_plies(), 3);
+    }
+
+    #[test]
+    fn variations_can_be_nested_promoted_and_deleted() {
+        let mut game = GameState::new();
+        play(&mut game, &["e2e4", "e7e5", "g1f3"]);
+        game.goto_ply(1);
+        play(&mut game, &["c7c5", "g1f3", "d7d6"]);
+        game.goto_ply(2);
+        play(&mut game, &["b1c3"]);
+        assert_eq!(
+            written(&game),
+            "1.e4 e5 ( 1...c5 2.Nf3 ( 2.Nc3 ) 2...d6 ) 2.Nf3"
+        );
+        let nc3 = game.current_node().unwrap();
+        assert!(game.promote(nc3, false));
+        assert_eq!(
+            written(&game),
+            "1.e4 e5 ( 1...c5 2.Nc3 ( 2.Nf3 d6 ) ) 2.Nf3"
+        );
+        assert!(game.promote(nc3, true));
+        assert_eq!(
+            written(&game),
+            "1.e4 c5 ( 1...e5 2.Nf3 ) 2.Nc3 ( 2.Nf3 d6 )"
+        );
+        assert!(!game.promote(nc3, true), "it is the main line now");
+        assert_eq!(game.current_node(), Some(nc3), "the board stays");
+
+        let c5 = game.tree().node(nc3).parent.unwrap();
+        assert_eq!(game.delete_from(c5), 2);
+        assert_eq!(written(&game), "1.e4 e5 2.Nf3");
+        assert_eq!(game.cur_ply(), 1, "the board steps back");
+        assert_eq!(game.total_plies(), 3);
+        game.goto_node(Some(nc3));
+        assert_eq!(game.cur_ply(), 1, "a deleted move cannot be shown");
+    }
+
+    #[test]
+    fn a_comment_in_front_of_a_variation_stays_when_it_becomes_the_game() {
+        let mut game = GameState::new();
+        play(&mut game, &["e2e4"]);
+        game.goto_start();
+        play(&mut game, &["d2d4"]);
+        let d4 = game.current_node().unwrap();
+        game.annotate(|tree| tree.node_mut(d4).before.push("better".to_string()));
+        assert_eq!(written(&game), "1.e4 ( {better} 1.d4 )");
+        game.promote(d4, false);
+        assert_eq!(written(&game), "1.d4 {better} ( 1.e4 )");
+    }
+
+    #[test]
+    fn an_engine_line_is_added_once() {
+        let mut game = GameState::new();
+        play(&mut game, &["e2e4", "e7e5"]);
+        let e4 = game.tree().main_line()[0];
+        let line: Vec<String> = ["c7c5", "g1f3", "e1e8"].map(str::to_string).to_vec();
+        let first = game.add_line(Some(e4), &line).unwrap();
+        assert_eq!(game.add_line(Some(e4), &line), Some(first));
+        assert_eq!(written(&game), "1.e4 e5 ( 1...c5 2.Nf3 )");
+        assert_eq!(game.cur_ply(), 2, "the board stays");
+    }
+
+    #[test]
+    fn a_mark_is_switched_on_and_off() {
+        let mut game = GameState::new();
+        play(&mut game, &["e2e4"]);
+        let e4 = game.current_node().unwrap();
+        game.toggle_nag(e4, 1);
+        game.toggle_nag(e4, 18);
+        game.toggle_nag(e4, 4);
+        assert_eq!(game.tree().node(e4).nags, [18, 4]);
+        game.toggle_nag(e4, 4);
+        assert_eq!(game.tree().node(e4).nags, [18]);
+    }
+
+    #[test]
+    fn a_game_starting_with_black_numbers_from_the_fen() {
+        let fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 7";
+        let mut game = GameState::from_fen(fen).unwrap();
+        play(&mut game, &["e7e5", "g1f3", "b8c6"]);
+        assert_eq!(written(&game), "7...e5 8.Nf3 Nc6");
     }
 }

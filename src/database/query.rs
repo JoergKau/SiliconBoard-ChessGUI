@@ -12,16 +12,22 @@
 //! budget allows. Counting is a separate query so the table can appear while
 //! the total is still being computed.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::types::Value;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
+use crate::chess::pgn;
+
+use super::codec::{result_text, StoredGame, STORED_COLUMNS, STORED_TABLES};
 use super::import::normalize_player;
 use super::model::{
-    DbStats, GameFilter, GamePage, GameRow, ResultMask, SideFilter, SortDir, SortKey,
+    DbStats, Explored, GameFilter, GamePage, GameRow, PositionTarget, ResultMask, SideFilter,
+    SortDir, SortKey,
 };
 use super::store::DbError;
+use super::{parallel, positions};
 
 /// One page of the table is this many rows unless a caller says otherwise.
 pub const DEFAULT_PAGE_SIZE: usize = 100;
@@ -171,15 +177,28 @@ fn build_where(filter: &GameFilter) -> (String, Vec<Value>) {
         values.push(Value::Integer(i64::from(from) * 10_000 + 101));
     }
     if let Some(to) = filter.year_to {
-        parts.push("g.date_key <= ?".to_string());
+        // 0 means that the year is unknown, not that it was long ago.
+        parts.push("g.date_key BETWEEN 1 AND ?".to_string());
         values.push(Value::Integer(i64::from(to) * 10_000 + 1231));
     }
 
-    if let Some(position) = filter.position {
-        parts.push(
-            "EXISTS (SELECT 1 FROM positions p WHERE p.game_id = g.id AND p.hash = ?)".to_string(),
-        );
-        values.push(Value::Integer(position as i64));
+    if let Some((from, to)) = &filter.eco {
+        parts.push("g.eco BETWEEN ? AND ?".to_string());
+        values.extend([Value::Text(from.clone()), Value::Text(to.clone())]);
+    }
+    // Black's last move may be missing.
+    if let Some(moves) = filter.moves_min {
+        parts.push("g.ply_count >= ?".to_string());
+        values.push(Value::Integer(i64::from(moves) * 2 - 1));
+    }
+    if let Some(moves) = filter.moves_max {
+        parts.push("g.ply_count <= ?".to_string());
+        values.push(Value::Integer(i64::from(moves) * 2));
+    }
+    let annotator = filter.annotator.trim();
+    if !annotator.is_empty() {
+        parts.push("g.annotator LIKE ? ESCAPE '\\'".to_string());
+        values.push(Value::Text(like_contains(annotator)));
     }
 
     (format!("WHERE {}", parts.join(" AND ")), values)
@@ -226,39 +245,24 @@ fn sort_column(key: SortKey) -> &'static str {
         SortKey::WhiteElo => "g.white_elo",
         SortKey::BlackElo => "g.black_elo",
         SortKey::PlyCount => "g.ply_count",
+        SortKey::Eco => "g.eco",
         SortKey::WhiteName => "w.name",
         SortKey::BlackName => "b.name",
     }
 }
 
-/// The `games.result` code as the PGN token.
-fn result_token(code: i64) -> String {
-    match code {
-        0 => "1-0",
-        1 => "0-1",
-        2 => "1/2-1/2",
-        _ => "*",
+/// Build the `WHERE` clause of a filter for a query on this connection.
+///
+/// Positions and material cannot be expressed in SQL. The games that have them
+/// are looked up here and end up in a temporary table of the connection.
+fn prepare_where(conn: &Connection, filter: &GameFilter) -> Result<(String, Vec<Value>), DbError> {
+    let (mut where_sql, values) = build_where(filter);
+    if positions::needed(filter) {
+        positions::prepare(conn, filter, &where_sql, values.clone())?;
+        where_sql.push_str(" AND ");
+        where_sql.push_str(positions::CONDITION);
     }
-    .to_string()
-}
-
-/// Whether the database has any position rows.
-fn has_position_index(conn: &Connection) -> Result<bool, DbError> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM positions LIMIT 1)",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(exists)
-}
-
-/// Refuse a position filter on a database that was imported without the index,
-/// instead of silently returning nothing.
-fn check_position_index(conn: &Connection, filter: &GameFilter) -> Result<(), DbError> {
-    if filter.position.is_some() && !has_position_index(conn)? {
-        return Err(DbError::NoPositionIndex);
-    }
-    Ok(())
+    Ok((where_sql, values))
 }
 
 /// One filtered page of the game table.
@@ -273,8 +277,7 @@ pub fn page(
     page: usize,
     page_size: usize,
 ) -> Result<GamePage, DbError> {
-    check_position_index(conn, filter)?;
-    let (where_sql, values) = build_where(filter);
+    let (where_sql, values) = prepare_where(conn, filter)?;
     let sql = format!(
         "SELECT g.id, w.name, b.name, g.date_key, g.result, COALESCE(e.name, ''),
                 g.white_elo, g.black_elo, g.ply_count, g.flags, COALESCE(g.eco, '')
@@ -299,7 +302,7 @@ pub fn page(
             white: row.get(1)?,
             black: row.get(2)?,
             date_key: row.get(3)?,
-            result: result_token(row.get::<_, i64>(4)?),
+            result: result_text(row.get(4)?).to_string(),
             event: row.get(5)?,
             white_elo: row.get(6)?,
             black_elo: row.get(7)?,
@@ -320,11 +323,22 @@ pub fn page(
 /// How many games the filter matches. Run as its own job: on a large database
 /// this takes seconds and must not hold up the first page.
 pub fn count(conn: &Connection, filter: &GameFilter) -> Result<u64, DbError> {
-    check_position_index(conn, filter)?;
-    let (where_sql, values) = build_where(filter);
+    let (where_sql, values) = prepare_where(conn, filter)?;
     let sql = format!("SELECT COUNT(*) FROM games g {where_sql}");
     let total: i64 = conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))?;
     Ok(total.max(0) as u64)
+}
+
+/// What was played in a position, in the games of `filter`. Its own position
+/// and material are left out. `None` when `cancel` was set.
+pub fn explore(
+    conn: &Connection,
+    filter: &GameFilter,
+    target: &PositionTarget,
+    cancel: &AtomicBool,
+) -> Result<Option<Explored>, DbError> {
+    let (where_sql, values) = build_where(filter);
+    positions::explore(conn, target, &where_sql, values, cancel)
 }
 
 /// Stored player names matching every token the user has typed so far.
@@ -391,75 +405,152 @@ pub fn stats(conn: &Connection) -> Result<DbStats, DbError> {
     })
 }
 
-/// The stored PGN text of one game.
+/// The PGN text of one game.
 pub fn load_game(conn: &Connection, id: i64) -> Result<Option<Vec<u8>>, DbError> {
-    let mut statement = conn.prepare("SELECT pgn FROM games WHERE id = ?1")?;
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {STORED_COLUMNS} FROM {STORED_TABLES} WHERE g.id = ?1"
+    ))?;
     let mut rows = statement.query([id])?;
     match rows.next()? {
-        Some(row) => {
-            let stored: Vec<u8> = row.get(0)?;
-            Ok(Some(super::store::decode_pgn(&stored)?))
-        }
+        Some(row) => Ok(Some(StoredGame::from_row(row, 0)?.text()?)),
         None => Ok(None),
     }
 }
 
-/// The stored PGN text of every game [`remove_duplicates`] would delete, in
-/// id order. The housekeeping action writes these to a PGN file before the
-/// rows go, so the user can check what was removed.
-pub fn duplicate_pgns(conn: &Connection) -> Result<Vec<Vec<u8>>, DbError> {
-    let mut statement = conn.prepare(
-        "SELECT pgn FROM games WHERE id NOT IN (
-             SELECT MIN(id) FROM games
+/// The later copies of every game that is stored more than once, in id order.
+///
+/// The import dedupe key already stops identical games; this finds the same
+/// game imported from two sources that write it differently. Pairing, date,
+/// result and move count only narrow the search down: two blitz games of one
+/// evening easily share all of them. A copy counts only when the starting
+/// position and every move are the same as well. Games without moves have
+/// nothing to compare and are never listed.
+///
+/// `None` means `cancel` was set before the search was complete.
+pub fn duplicate_ids(conn: &Connection, cancel: &AtomicBool) -> Result<Option<Vec<i64>>, DbError> {
+    let mut candidates = conn.prepare(
+        "SELECT g.id, g.white_id, g.black_id, g.date_key, g.result, g.ply_count
+         FROM games g JOIN (
+             SELECT white_id, black_id, date_key, result, ply_count FROM games
+             WHERE ply_count > 0
              GROUP BY white_id, black_id, date_key, result, ply_count
-         ) ORDER BY id",
+             HAVING COUNT(*) > 1
+         ) c ON g.white_id = c.white_id AND g.black_id = c.black_id
+            AND g.date_key = c.date_key AND g.result = c.result
+            AND g.ply_count = c.ply_count
+         ORDER BY g.white_id, g.black_id, g.date_key, g.result, g.ply_count, g.id",
     )?;
-    let mut rows = statement.query([])?;
-    let mut games = Vec::new();
+    let mut rows = candidates.query([])?;
+    let mut group: Option<[i64; 5]> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut duplicates = Vec::new();
     while let Some(row) = rows.next()? {
-        let stored: Vec<u8> = row.get(0)?;
-        games.push(super::store::decode_pgn(&stored)?);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let id: i64 = row.get(0)?;
+        let key = [
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ];
+        if group != Some(key) {
+            group = Some(key);
+            seen.clear();
+        }
+        if let Some(line) = comparable_game(conn, id)? {
+            if !seen.insert(line) {
+                duplicates.push(id);
+            }
+        }
+    }
+    duplicates.sort_unstable();
+    Ok(Some(duplicates))
+}
+
+/// Starting position and mainline of a stored game in one comparable string,
+/// or `None` when it has no readable moves.
+fn comparable_game(conn: &Connection, id: i64) -> Result<Option<String>, DbError> {
+    let Some(stored) = load_game(conn, id)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&stored);
+    let (tags, movetext) = pgn::scan_game_text(&text);
+    let moves = pgn::comparable_moves(&movetext);
+    if moves.is_empty() {
+        return Ok(None);
+    }
+    let start = tags
+        .iter()
+        .find(|(name, _)| name == "FEN")
+        .map_or("", |(_, value)| value.trim());
+    Ok(Some(format!("{start}\n{moves}")))
+}
+
+/// The stored PGN texts of the games `ids`, in that order. The housekeeping
+/// action writes these to a PGN file before the rows go, so the user can check
+/// what was removed.
+pub fn stored_pgns(conn: &Connection, ids: &[i64]) -> Result<Vec<Vec<u8>>, DbError> {
+    let mut games = Vec::with_capacity(ids.len());
+    for id in ids {
+        games.extend(load_game(conn, *id)?);
     }
     Ok(games)
 }
 
-/// Delete the later copy of every game that differs in formatting only.
-///
-/// The import dedupe key already stops identical games; this cleanup catches
-/// the same pairing, date, result and move count imported from two different
-/// sources, keeping the lowest id (the first import).
-pub fn remove_duplicates(conn: &Connection) -> Result<u64, DbError> {
-    let removed = conn.execute(
-        "DELETE FROM games WHERE id NOT IN (
-             SELECT MIN(id) FROM games
-             GROUP BY white_id, black_id, date_key, result, ply_count
-         )",
-        [],
-    )?;
+/// Delete the games `ids` in one transaction. Returns how many there were.
+pub fn delete_games(conn: &Connection, ids: &[i64]) -> Result<u64, DbError> {
+    let tx = conn.unchecked_transaction()?;
+    let mut removed = 0;
+    {
+        let mut statement = tx.prepare("DELETE FROM games WHERE id = ?1")?;
+        for id in ids {
+            removed += statement.execute([id])?;
+        }
+    }
+    tx.commit()?;
     Ok(removed as u64)
 }
 
-/// Delete every row of the position index and compact the file.
-///
-/// The index is by far the largest part of a database imported with position
-/// indexing on; removing it returns the file to roughly the size of its PGN
-/// text. The table and its index stay in place, so "Rebuild position index"
-/// can fill it again later.
-pub fn remove_position_index(
-    conn: &Connection,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<u64, DbError> {
-    use std::sync::atomic::Ordering;
-
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(0);
+/// Delete game `id` with the names that no other game uses. Returns when it was
+/// added, or `None` when there is no such game.
+pub fn take_game(conn: &Connection, id: i64) -> Result<Option<i64>, DbError> {
+    let row: Option<(i64, [Option<i64>; 4])> = conn
+        .query_row(
+            "SELECT added_at, white_id, black_id, event_id, site_id FROM games WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?],
+                ))
+            },
+        )
+        .optional()?;
+    let Some((added_at, [white, black, event, site])) = row else {
+        return Ok(None);
+    };
+    conn.execute("DELETE FROM games WHERE id = ?1", [id])?;
+    for player in [white, black] {
+        conn.execute(
+            "DELETE FROM players WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM games WHERE white_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM games WHERE black_id = ?1)",
+            [player],
+        )?;
     }
-    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM positions", [], |row| row.get(0))?;
-    if rows > 0 {
-        conn.execute("DELETE FROM positions", [])?;
+    for (table, column, name) in [("events", "event_id", event), ("sites", "site_id", site)] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM games WHERE {column} = ?1)"
+            ),
+            [name],
+        )?;
     }
-    conn.execute_batch("VACUUM; PRAGMA optimize;")?;
-    Ok(rows.max(0) as u64)
+    Ok(Some(added_at))
 }
 
 /// Delete games that have no moves at all.
@@ -513,8 +604,9 @@ pub fn remove_empty_games(
 
 /// Write the games the filter matches as one PGN file.
 ///
-/// Games are read in chunks so a whole-database export never holds more than a
-/// few hundred PGN texts at a time. Returns the number written.
+/// The ids are collected first, so that the last games are found as fast as
+/// the first ones. The texts are read in chunks: a whole-database export never
+/// holds more than a few thousand at a time. Returns the number written.
 pub fn export_pgn(
     conn: &Connection,
     filter: &GameFilter,
@@ -522,66 +614,52 @@ pub fn export_pgn(
     direction: SortDir,
     target: &std::path::Path,
     progress: &mut dyn FnMut(u64),
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
 ) -> Result<u64, DbError> {
     use std::io::Write;
-    use std::sync::atomic::Ordering;
 
-    let (where_sql, values) = build_where(filter);
-    let sql = format!(
-        "SELECT g.id, g.pgn FROM games g
-         JOIN players w ON w.id = g.white_id
-         JOIN players b ON b.id = g.black_id
-         {where_sql}
-         ORDER BY {column} {dir}, g.id {dir}
-         LIMIT ? OFFSET ?",
-        column = sort_column(sort),
-        dir = direction.sql()
-    );
-    let file = std::fs::File::create(target).map_err(|source| DbError::Io {
+    const CHUNK: usize = 2_000;
+    let failed = |source| DbError::Io {
         path: target.to_path_buf(),
         source,
-    })?;
+    };
+    let (where_sql, values) = prepare_where(conn, filter)?;
+    let ids: Vec<i64> = conn
+        .prepare(&format!(
+            "SELECT g.id FROM games g
+             JOIN players w ON w.id = g.white_id
+             JOIN players b ON b.id = g.black_id
+             {where_sql}
+             ORDER BY {column} {dir}, g.id {dir}",
+            column = sort_column(sort),
+            dir = direction.sql()
+        ))?
+        .query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut select = conn.prepare(&format!(
+        "SELECT {STORED_COLUMNS} FROM {STORED_TABLES} WHERE g.id = ?1"
+    ))?;
+    let file = std::fs::File::create(target).map_err(failed)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
     let mut written = 0u64;
-    let mut offset = 0usize;
-    loop {
-        let mut chunk = values.clone();
-        chunk.push(Value::Integer(500));
-        chunk.push(Value::Integer(offset as i64));
-        let mut statement = conn.prepare(&sql)?;
-        let mut rows = statement.query(rusqlite::params_from_iter(chunk))?;
-        let mut any = false;
-        while let Some(row) = rows.next()? {
-            any = true;
-            let stored: Vec<u8> = row.get(1)?;
-            let pgn = super::store::decode_pgn(&stored)?;
-            writer.write_all(&pgn).map_err(|source| DbError::Io {
-                path: target.to_path_buf(),
-                source,
-            })?;
-            writer.write_all(b"\n\n").map_err(|source| DbError::Io {
-                path: target.to_path_buf(),
-                source,
-            })?;
-            written += 1;
-            if written.is_multiple_of(500) {
-                progress(written);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                writer.flush().ok();
-                return Ok(written);
-            }
-        }
-        if !any {
+    for chunk in ids.chunks(CHUNK) {
+        if cancel.load(Ordering::Relaxed) {
             break;
         }
-        offset += 500;
+        let games: Vec<StoredGame> = chunk
+            .iter()
+            .map(|id| select.query_row([id], |row| StoredGame::from_row(row, 0)))
+            .collect::<Result<_, _>>()?;
+        for text in parallel::map(&games, StoredGame::text) {
+            writer
+                .write_all(&text?)
+                .and_then(|()| writer.write_all(b"\n\n"))
+                .map_err(failed)?;
+            written += 1;
+        }
+        progress(written);
     }
-    writer.flush().map_err(|source| DbError::Io {
-        path: target.to_path_buf(),
-        source,
-    })?;
+    writer.flush().map_err(failed)?;
     progress(written);
     Ok(written)
 }
@@ -589,7 +667,7 @@ pub fn export_pgn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::model::ImportOptions;
+    use crate::database::model::{ImportOptions, PositionTarget};
     use crate::database::{import, store};
     use std::sync::atomic::AtomicBool;
 
@@ -618,6 +696,63 @@ mod tests {
 
     fn load(db: &std::path::Path) -> Connection {
         store::connection(db).unwrap()
+    }
+
+    /// What the housekeeping action would delete now.
+    fn duplicate_pgns(conn: &Connection) -> Result<Vec<Vec<u8>>, DbError> {
+        let ids = duplicate_ids(conn, &AtomicBool::new(false))?.unwrap();
+        stored_pgns(conn, &ids)
+    }
+
+    /// Find the duplicates and delete them.
+    fn remove_duplicates(conn: &Connection) -> Result<u64, DbError> {
+        let ids = duplicate_ids(conn, &AtomicBool::new(false))?.unwrap();
+        delete_games(conn, &ids)
+    }
+
+    #[test]
+    fn only_games_with_the_same_moves_are_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("blitz.sbd");
+        store::create(&db, "T", "").unwrap();
+        let source = dir.path().join("games.pgn");
+        // Same players, day, result and length throughout.
+        let game = |tags: &str, moves: &str| {
+            format!("[White \"A\"]\n[Black \"B\"]\n[Date \"2024.05.01\"]\n[Result \"1-0\"]\n{tags}\n{moves} 1-0\n\n")
+        };
+        let fen = "[SetUp \"1\"]\n[FEN \"4k3/4p3/8/8/8/8/4P3/4K3 w - - 0 1\"]\n";
+        std::fs::write(
+            &source,
+            [
+                game("[Round \"1\"]\n", "1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7#"),
+                game("[Round \"2\"]\n", "1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5"),
+                game(
+                    "",
+                    "1.e4 {again} e5 2.Bc4 Nc6 (2... Nf6) 3.Qh5 $1 Nf6 4.Qxf7",
+                ),
+                game("", "1. e4 e5"),
+                game(fen, "1. e4 e5"),
+                game("", ""),
+                game("", ""),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        import::import_pgn(
+            &db,
+            &source,
+            &ImportOptions::default(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let conn = load(&db);
+        assert_eq!(
+            duplicate_ids(&conn, &AtomicBool::new(false)).unwrap(),
+            Some(vec![3]),
+            "only the annotated copy of game 1 repeats another game"
+        );
+        assert_eq!(duplicate_ids(&conn, &AtomicBool::new(true)).unwrap(), None);
     }
 
     #[test]
@@ -950,115 +1085,42 @@ mod tests {
     }
 
     #[test]
-    fn removing_duplicates_also_removes_position_rows() {
+    fn the_position_filter_finds_every_game_with_the_position() {
         let dir = tempfile::tempdir().unwrap();
-        let db = sample_db(&dir);
-        let conn = load(&db);
-        // Give game one a position row, then insert its duplicate (id 4) and
-        // index that too.
-        conn.execute(
-            "INSERT INTO positions(game_id, hash, ply) VALUES(1, 42, 0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO games(white_id, black_id, event_id, date_key, result,
-                ply_count, flags, pgn, dedupe, added_at)
-             SELECT white_id, black_id, event_id, date_key, result, ply_count, flags,
-                    pgn, randomblob(8), added_at FROM games WHERE id = 1",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO positions(game_id, hash, ply) VALUES(4, 42, 0)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(remove_duplicates(&conn).unwrap(), 1);
-        let positions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM positions", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(
-            positions, 1,
-            "the deleted game's position row must go; the kept game's stays"
-        );
+        let conn = load(&sample_db(&dir));
+        let filter = |moves: &str| GameFilter {
+            position: Some(PositionTarget::from(&pgn::parse_pgn(moves).unwrap())),
+            ..GameFilter::default()
+        };
+        assert_eq!(count(&conn, &filter("*")).unwrap(), 3);
+        assert_eq!(count(&conn, &filter("1. e4 *")).unwrap(), 2);
+        assert_eq!(count(&conn, &filter("1. a4 *")).unwrap(), 0);
+        // Together with another condition, and as a page.
+        let ding = GameFilter {
+            player: "ding".to_string(),
+            ..filter("1. e4 *")
+        };
+        let rows = page(&conn, &ding, SortKey::Id, SortDir::Asc, 0, 10)
+            .unwrap()
+            .rows;
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [3]);
+
+        // The result of a search is not used for a changed database.
+        assert_eq!(delete_games(&conn, &[1]).unwrap(), 1);
+        assert_eq!(count(&conn, &filter("1. e4 *")).unwrap(), 1);
     }
 
     #[test]
-    fn removing_empty_games_also_removes_position_rows() {
+    fn games_without_a_year_are_not_old_games() {
         let dir = tempfile::tempdir().unwrap();
-        let db = sample_db(&dir);
-        let conn = load(&db);
-        conn.execute(
-            "INSERT INTO games(white_id, black_id, ply_count, flags, pgn, dedupe, added_at)
-             VALUES(1, 1, 0, 0, X'00', randomblob(8), 0)",
-            [],
-        )
-        .unwrap();
-        let empty_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO positions(game_id, hash, ply) VALUES(?1, 42, 0)",
-            [empty_id],
-        )
-        .unwrap();
-        assert_eq!(
-            remove_empty_games(&conn, &mut |_, _| {}, &AtomicBool::new(false))
-                .unwrap()
-                .0,
-            1
-        );
-        let positions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM positions", [], |row| row.get(0))
+        let conn = load(&sample_db(&dir));
+        conn.execute("UPDATE games SET date_key = 0 WHERE id = 1", [])
             .unwrap();
-        assert_eq!(positions, 0);
-    }
-
-    #[test]
-    fn the_position_filter_needs_an_index_and_matches_indexed_games() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("positions.sbd");
-        let pgn = dir.path().join("games.pgn");
-        std::fs::write(
-            &pgn,
-            "[Event \"A\"]\n[White \"One\"]\n[Black \"Two\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
-             [Event \"B\"]\n[White \"Three\"]\n[Black \"Four\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n",
-        )
-        .unwrap();
-        store::create(&db, "Positions", "").unwrap();
-        let indexed = GameFilter {
-            position: Some(0x463b_9618_1691_fc9c),
+        let until = GameFilter {
+            year_to: Some(2023),
             ..GameFilter::default()
         };
-        let conn = load(&db);
-        assert!(
-            matches!(
-                count(&conn, &indexed),
-                Err(crate::database::DbError::NoPositionIndex)
-            ),
-            "an unindexed database must say so, not return nothing"
-        );
-        drop(conn);
-
-        import::import_pgn(
-            &db,
-            &pgn,
-            &ImportOptions {
-                validate_moves: false,
-                index_positions: true,
-            },
-            &mut |_| {},
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let conn = load(&db);
-        // The start position is in both games.
-        assert_eq!(count(&conn, &indexed).unwrap(), 2);
-        // After 1.e4 only the first game has it.
-        let after_e4 = GameFilter {
-            position: Some(crate::chess::pgn::parse_pgn("1. e4 *").unwrap().zobrist()),
-            ..GameFilter::default()
-        };
-        assert_eq!(count(&conn, &after_e4).unwrap(), 1);
+        assert_eq!(count(&conn, &until).unwrap(), 1);
     }
 
     #[test]
@@ -1080,5 +1142,106 @@ mod tests {
         assert_eq!(written, 3);
         let text = std::fs::read_to_string(&target).unwrap();
         assert_eq!(text.matches("[Event ").count(), 3);
+    }
+
+    #[test]
+    fn games_are_found_by_opening_length_annotator_and_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sample_db(&dir);
+        for text in [
+            "[White \"X\"]\n[Annotator \"Müller, K\"]\n\n1. e4 {!} e5 2. Nf3 Nc6 3. Bb5 *\n",
+            "[White \"Y\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/8/8/8/r3P3/R3K3 w - - 0 1\"]\n\n\
+             1. Kf1 Rxa1+ 2. Kg2 Kd7 *\n",
+        ] {
+            import::save_game(&db, None, text).unwrap();
+        }
+        let conn = load(&db);
+        let ids = |filter: GameFilter| -> Vec<i64> {
+            let page = page(&conn, &filter, SortKey::Id, SortDir::Asc, 0, 100).unwrap();
+            assert_eq!(count(&conn, &filter).unwrap(), page.rows.len() as u64);
+            page.rows.iter().map(|row| row.id).collect()
+        };
+        let eco = |text: &str| GameFilter {
+            eco: crate::database::parse_eco_range(text),
+            ..GameFilter::default()
+        };
+        // Game 3 has no ECO tag, only the moves of B50.
+        assert_eq!(ids(eco("B")), [3]);
+        assert_eq!(ids(eco("C60-C99")), [1, 4]);
+        assert_eq!(ids(eco("D02")), [2]);
+        let moves = |min: Option<u32>, max: Option<u32>| GameFilter {
+            moves_min: min,
+            moves_max: max,
+            ..GameFilter::default()
+        };
+        assert_eq!(ids(moves(Some(3), None)), [4]);
+        assert_eq!(ids(moves(Some(2), Some(2))), [1, 2, 3, 5]);
+        let annotator = GameFilter {
+            annotator: "müller".to_string(),
+            ..GameFilter::default()
+        };
+        assert_eq!(ids(annotator), [4]);
+        let material = |text: &str| GameFilter {
+            material: crate::database::Material::parse(text),
+            ..GameFilter::default()
+        };
+        assert_eq!(ids(material("KP-KR")), [5]);
+        assert_eq!(
+            ids(material("RP-R")),
+            Vec::<i64>::new(),
+            "only in an exchange"
+        );
+        let both = GameFilter {
+            position: Some(PositionTarget::from(
+                &crate::chess::GameState::from_fen("4k3/8/8/8/8/8/r3P3/R3K3 w - - 0 1").unwrap(),
+            )),
+            ..material("R-P")
+        };
+        assert_eq!(ids(both), [5]);
+    }
+
+    #[test]
+    fn the_explorer_counts_the_moves_of_a_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sample_db(&dir);
+        // The same position by another way, and a game that ends in it.
+        for text in [
+            "[Result \"0-1\"]\n[Date \"2020.01.01\"]\n\n1. Nf3 e5 2. e4 Nf6 0-1\n",
+            "[Result \"*\"]\n\n1. e4 e5 2. Nf3 *\n",
+        ] {
+            import::save_game(&db, None, text).unwrap();
+        }
+        let conn = load(&db);
+        let look = |moves: &str, filter: &GameFilter| {
+            let target = PositionTarget::from(&crate::chess::pgn::parse_pgn(moves).unwrap());
+            explore(&conn, filter, &target, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap()
+        };
+        let all = GameFilter::default();
+        let found = look("1. e4 e5 2. Nf3 *", &all);
+        assert_eq!(found.total.games, 3);
+        assert_eq!(found.total.white_score(), Some(25.0));
+        let moves: Vec<(&str, u64)> = found
+            .moves
+            .iter()
+            .map(|m| (m.san.as_str(), m.count.games))
+            .collect();
+        assert_eq!(moves, [("Nc6", 1), ("Nf6", 1)]);
+        assert_eq!(found.moves[0].count.average_elo(), Some(2_782));
+        assert_eq!(found.moves[1].count.last_year, 2_020);
+
+        let start = look("*", &all);
+        assert_eq!((start.total.games, start.moves[0].san.as_str()), (5, "e4"));
+        assert_eq!(start.moves[0].count.games, 3);
+        let carlsen = GameFilter {
+            player: "carlsen".to_string(),
+            ..GameFilter::default()
+        };
+        assert_eq!(look("*", &carlsen).total.games, 2);
+
+        let target = PositionTarget::from(&crate::chess::GameState::new());
+        let stopped = explore(&conn, &all, &target, &AtomicBool::new(true)).unwrap();
+        assert_eq!(stopped, None);
     }
 }

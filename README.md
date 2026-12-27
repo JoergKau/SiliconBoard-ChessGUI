@@ -8,11 +8,16 @@ bottom, and a flat toolbar across the top. It runs on **macOS (Apple Silicon)**,
 **Linux (x86-64)** and **Windows (x86-64)** from the same source tree.
 
 - **Analysis:** two engine slots with live depth, nodes, speed, evaluation
-  and principal variation; a best-move arrow on the board for each engine
+  and up to five lines each; a best-move arrow on the board for each engine
   (green for A, red for B); Start / Abort; per-card play/pause. Each card's
   engine name is a pulldown of the known engines (loaded A/B and the engines
   used before, remembered across launches, the same list as the tournament
   window) with Browse….
+- **Annotating:** variations, comments and marks such as `!` and `?` can be
+  edited in the move list and are saved in the PGN. See
+  [Annotating and analysing a game](#annotating-and-analysing-a-game).
+- **Game analysis:** an engine goes through the whole game, marks the mistakes
+  and draws the evaluation curve.
 - **Play:** human vs engine (either colour), engine vs engine, clocks with
   flag handling, resign, draw offers, threefold-repetition claims.
 - **Play from a position:** paste a FEN into the top bar and choose
@@ -27,8 +32,8 @@ bottom, and a flat toolbar across the top. It runs on **macOS (Apple Silicon)**,
 - **Tournaments:** **Match**, **Round-Robin** and **Gauntlet** formats play on
   the main board with time control, books, adjudication and one PGN.
 - **Chess databases:** keep game collections in SQLite-backed `.sbd` files,
-  import PGN or Scid collections, filter and sort them, and load a game onto
-  the board. See [Chess databases](#chess-databases).
+  import PGN or Scid collections, save your own games, filter and sort them,
+  and see in the opening explorer what was played in a position. See [Chess databases](#chess-databases).
 - **Everything else:** PolyGlot opening books, PGN open/save including a
   multi-game browser, FEN import/export, board themes and piece sets,
   figurine piece letters, persistent settings, a session log.
@@ -50,10 +55,10 @@ packaged form differs:
 | Windows (x86-64) | `SiliconBoard-<version>-windows-x86_64.zip` | unpack, then run `bin\siliconboard.exe` |
 
 Every source release also has GitHub's generated `.tar.gz`/`.zip` archives.
-The macOS and Linux archives are also committed at the repository root, so a
-clone is ready to run on those platforms; the Windows zip is built with
-`package-windows.ps1` (see [Packaging a release](#packaging-a-release)).
-Checksums for the committed archives are in [SHA256SUMS](SHA256SUMS).
+The archives are built by GitHub Actions (see
+[Packaging a release](#packaging-a-release)), and each release has a
+`SHA256SUMS` file with their checksums. The archives at the repository root are
+those of version 1.4.2.
 
 **macOS first launch:** the app is ad-hoc signed but not notarized, so a
 downloaded copy is quarantined. Right-click the app → **Open**, then confirm
@@ -147,6 +152,30 @@ the choice is kept in the settings and restored at the next start-up.
 to download, we recommend the
 [PolyGlot book collection](https://github.com/ChrisWhittington/polyglot-books).
 
+## Annotating and analysing a game
+
+In analysis mode the move list is also the editor:
+
+- Play another move at an earlier position to start a **variation**. The
+  moves already there stay.
+- **Right-click a move** to mark it (`!`, `?`, `±`, …), to make its variation
+  the main line, or to delete it and what follows. **Undo delete** brings
+  deleted moves back.
+- The **comment field** belongs to the move on the board, or to the whole game
+  at the starting position.
+- **−** and **+** on the evaluation panel set how many lines the engines show,
+  up to five. A click on a line adds it as a variation.
+
+_Engine → Analyse game…_ evaluates every position of the main line with one
+engine for the time you choose. A move that costs 5, 10 or 15 percentage
+points of winning chance is marked `?!`, `?` or `??`, and the better line is
+added if you like. The curve shows White's winning chance; click it to go to a
+move. The evaluations are stored as `[%eval …]` comments, so the curve is back
+when the PGN is opened again.
+
+Loading another game does not lose unsaved changes: _Game → Back to the
+unsaved game_ brings the last one back, until SiliconBoard is closed.
+
 ## Syzygy tablebases
 
 Engines can use Syzygy tablebase files (`*.rtbw` / `*.rtbz`) for endgame
@@ -173,36 +202,49 @@ to every loaded engine — and to every engine loaded later — as the
 
 ## Chess databases
 
-SiliconBoard keeps chess databases as one SQLite file each (`*.sbd`). Games
-are stored deflate-compressed exactly as the PGN they came from, so comments,
-variations, NAGs and unknown tags survive while a database stays near the size
-of its source file; a metadata index beside them makes filtering and sorting
-instant even for millions of games.
+SiliconBoard keeps chess databases as one SQLite file each (`*.sbd`). A plain
+game takes one byte per half-move plus the tags that are not in the game table
+already, so a database of plain games is about a third of the size of its PGN.
+Games with comments, variations, NAGs or an unusual spelling keep their text,
+compressed; with a comment on every move it is about half the size. Nothing
+but line breaks and spacing is lost, and an export gives the games back.
+
+A database written by SiliconBoard 1.4.2 or older is converted when it is
+opened for the first time. Older versions cannot open it afterwards.
 
 - **New database…** (Database menu) asks for a name, a description and a PGN
-  file, then imports it. The result lives in
+  file to import. Without a file the database starts empty. It lives in
   `~/Documents/SiliconBoard/databases/<file name>.sbd`.
 - **Open database…** opens an `.sbd`; a `.pgn`, `.si4` or `.si5` is offered
   as a new database instead, so a downloaded collection or a Scid file is
   converted once and opens instantly afterwards.
 - The overview shows the game, player and event counts and the housekeeping
-  actions: **Remove Duplicates** (same players, date, result and move count),
-  **Remove Empty Games**, **Rebuild position index**, **Remove position
-  index**, **Add Games** (import another PGN) and **Export to PGN**.
+  actions: **Remove Duplicates** (same players, date, result and moves),
+  **Remove Empty Games**, **Add Games** (import another PGN) and **Export to
+  PGN**.
 - **Open database →** shows the browser: filter by player name, side, Elo,
-  event, result, year and position; click a column header to sort; double
-  click a game to load it on the board.
+  event, result, year, position, ECO code (`B90`, `B9` or `B80-B99`), number
+  of moves, annotator and material (`KRP-KR`, with either colour); click a
+  column header to sort; double click a game to load it on the board.
+- **Save game…** puts the game on the board into the open database. A game
+  that came from there can be saved in its place or as a new one. The same
+  window edits the tags; _Game → Game details…_ opens it too.
+- **Delete game…** under the table deletes the selected game.
+- **Opening explorer** shows beside the board what was played in the current
+  position: games, results, White's score, the average rating of the player to
+  move and the last year. A click plays the move. The filters of the browser
+  apply, except position and material. It pauses while a game is played, so
+  that the engines keep the processor.
+- Games without an ECO tag get the code of their moves for the filter and the
+  table. Their PGN stays as it is.
 - Re-importing the same file adds nothing — every game carries a stable
   fingerprint — so the monthly update of a downloaded collection only
   appends what is new.
 
-The **Position** filter matches a FEN against an index of every position of
-each game. That index stores one row per ply, so it can make a database several
-times larger than its games; it is off by default and built during an import
-when *Index positions* is ticked (which also makes the import slower). A
-database imported without it says so when the Position field is used.
-**Remove position index** deletes the index and compacts the file; **Rebuild
-position index** fills it again.
+The **Position** filter finds every game that went through a FEN, at any move.
+This filter and the explorer play through the stored games on all processor
+cores, a million of them in about a second, so they need no index. The
+**Material** filter has to look at whole games and takes a few seconds.
 
 Scid support (`si4`/`si5`) comes from a GPL-3.0-or-later crate and is a
 Cargo feature (`scid`, on by default). Converting a Gigabase takes a while
@@ -219,7 +261,7 @@ Paths follow the platform's conventions:
 | Settings | `~/Library/Application Support/SiliconBoard/settings.json` | `~/.config/siliconboard/settings.json` (`$XDG_CONFIG_HOME`) | `%APPDATA%\SiliconBoard\settings.json` |
 | Session logs | `~/Library/Logs/SiliconBoard/` | `~/.local/state/siliconboard/logs/` (`$XDG_STATE_HOME`) | `%LOCALAPPDATA%\SiliconBoard\logs\` |
 | Databases | `~/Documents/SiliconBoard/databases/` | `~/Documents/SiliconBoard/databases/` | `%USERPROFILE%\Documents\SiliconBoard\databases\` |
-| Tournament PGN | `~/Documents/SiliconBoard/engine-match.pgn` | `~/Documents/SiliconBoard/engine-match.pgn` | `%USERPROFILE%\Documents\SiliconBoard\engine-match.pgn` |
+| Tournament PGN | `~/Documents/SiliconBoard/engine-match.pgn`, then `-2`, `-3` … | `~/Documents/SiliconBoard/engine-match.pgn` | `%USERPROFILE%\Documents\SiliconBoard\engine-match.pgn` |
 
 On Windows the Documents folder is read from the system, so a redirected or
 OneDrive-synced Documents folder is used instead of assuming
@@ -247,8 +289,8 @@ Two environment variables change logging for one run:
 ## Packaging a release
 
 The macOS, Linux and Windows scripts read the version from `Cargo.toml` and
-print the archive's SHA-256. The generated archives are committed at the
-repository root and attached to a GitHub release.
+print the archive's SHA-256. GitHub Actions runs them for a release; they work
+on your own computer as well.
 
 **macOS:**
 
@@ -315,11 +357,12 @@ writes the `.zip` and prints its SHA-256. The folder can be moved anywhere:
 the asset resolver walks up from `bin\siliconboard.exe` to the neighbouring
 `public\` and `PGN\`.
 
-**Publishing:** create one release tag (for example `v1.4.2`) and attach one
-asset per platform plus a `SHA256SUMS` file. The macOS `.app` bundle, the
-Linux tarball and the Windows zip are different on purpose and cannot share
-one artifact. Keep the committed copies at the repository root in step with
-the release assets.
+**Publishing:** set the version in `Cargo.toml`, add its section to
+`RELEASE_NOTES.md`, and push a branch `release/<version>`. The workflow
+[`release.yml`](.github/workflows/release.yml) builds and tests all three
+platforms. Then push the tag (for example `v2.0.0`): the workflow builds again
+and publishes a GitHub release with one archive per platform, `SHA256SUMS` and
+the text of that section. Nothing is published when a platform fails.
 
 ## Development
 

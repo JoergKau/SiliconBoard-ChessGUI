@@ -39,6 +39,15 @@ pub const WHITE_MOVE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 /// Black's moves in the move list (light red), so each side reads at a glance.
 pub const BLACK_MOVE: Color32 = Color32::from_rgb(0xff, 0x9e, 0x9e);
 
+/// White's moves in a variation.
+pub const WHITE_VARIATION: Color32 = Color32::from_rgb(0xb4, 0xba, 0xc6);
+
+/// Black's moves in a variation.
+pub const BLACK_VARIATION: Color32 = Color32::from_rgb(0xc4, 0x90, 0x94);
+
+/// The mark of a mistake (`?`), between an inaccuracy and a blunder.
+pub const MISTAKE_ORANGE: Color32 = Color32::from_rgb(0xff, 0xa8, 0x4d);
+
 /// PGN comments in the move list: a soft green, so the annotator's prose is
 /// distinct from the moves without competing with the neon evaluation green.
 pub const PGN_COMMENT: Color32 = Color32::from_rgb(0x78, 0xc8, 0x8c);

@@ -1,6 +1,6 @@
 [package]
 name = "siliconboard"
-version = "1.4.2"
+version = "2.0.0"
 edition = "2021"
 description = "SiliconBoard — A modern, high-performance UCI Chess GUI for macOS, Linux and Windows, written in Rust"
 authors = ["SiliconBoard Contributors"]

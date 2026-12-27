@@ -9,6 +9,10 @@
 //! | [`import`] | PGN → rows, batching, progress, cancel |
 //! | [`pgn_stream`] | streaming game splitter for large files |
 //! | [`dedupe`] | the stable fingerprint that makes a re-import a no-op |
+//! | [`codec`] | how a game is stored: one byte per half-move, or its text |
+//! | [`positions`] | finding the games with a position, and the moves played there |
+//! | [`parallel`] | spreading work on many games over the cores |
+//! | [`upgrade`] | converting databases of older builds |
 //! | [`query`] | filtered pages, counts, stats, maintenance, PGN export |
 //! | [`scid`] | the only place that knows the Scid decoder crate |
 //!
@@ -16,17 +20,22 @@
 //! meant to be called from `tokio::task::spawn_blocking`. Nothing in this
 //! module knows about egui or about the app's event channel.
 
+pub mod codec;
 pub mod dedupe;
 pub mod import;
 pub mod model;
+pub mod parallel;
 pub mod pgn_stream;
+pub mod positions;
 pub mod query;
 pub mod scid;
 pub mod store;
+pub mod upgrade;
 
 pub use model::{
-    DatabaseInfo, DbStats, GameFilter, GamePage, GameRow, ImportOptions, ImportSummary,
-    JobProgress, ResultMask, SideFilter, SortDir, SortKey,
+    parse_eco_range, DatabaseInfo, DbGame, DbStats, Explored, GameFilter, GamePage, GameRow,
+    ImportOptions, ImportSummary, JobProgress, Material, MoveCount, PositionTarget, ResultMask,
+    SideFilter, SortDir, SortKey,
 };
 pub use store::DbError;
 
@@ -95,6 +104,15 @@ pub fn open(path: &Path) -> Result<DatabaseInfo, DbError> {
     store::open(path)
 }
 
+/// [`open`] for a file the user picked: one from an older build is converted
+/// first, which `progress` follows.
+pub fn open_with_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(JobProgress),
+) -> Result<DatabaseInfo, DbError> {
+    store::open_with_progress(path, progress)
+}
+
 /// The overview counts.
 pub fn stats(path: &Path) -> Result<DbStats, DbError> {
     let conn = store::connection(path)?;
@@ -118,6 +136,30 @@ pub fn page(
 pub fn count(path: &Path, filter: &GameFilter) -> Result<u64, DbError> {
     let conn = store::connection(path)?;
     query::count(&conn, filter)
+}
+
+/// What was played in a position, in the games that `filter` matches. `None`
+/// when `cancel` was set before the end.
+pub fn explore(
+    path: &Path,
+    filter: &GameFilter,
+    target: &PositionTarget,
+    cancel: &AtomicBool,
+) -> Result<Option<Explored>, DbError> {
+    let conn = store::connection(path)?;
+    query::explore(&conn, filter, target, cancel)
+}
+
+/// Store the game in `text`: in place of `replace`, or as a new one. Returns
+/// what is in the database now. A game that is not there as it was read any
+/// more is not replaced.
+pub fn save_game(path: &Path, replace: Option<&DbGame>, text: &str) -> Result<DbGame, DbError> {
+    import::save_game(path, replace, text)
+}
+
+/// Delete one game. `false` when it was not there.
+pub fn delete_game(path: &Path, id: i64) -> Result<bool, DbError> {
+    import::delete_game(path, id)
 }
 
 /// Up to `limit` stored player names matching what the user has typed.
@@ -178,7 +220,14 @@ pub fn remove_duplicates(
     cancel: &AtomicBool,
 ) -> Result<DuplicateRemoval, DbError> {
     let conn = store::connection(path)?;
-    let removed_games = query::duplicate_pgns(&conn)?;
+    let Some(duplicates) = query::duplicate_ids(&conn, cancel)? else {
+        return Ok(DuplicateRemoval {
+            removed: 0,
+            saved: None,
+            cancelled: true,
+        });
+    };
+    let removed_games = query::stored_pgns(&conn, &duplicates)?;
     if removed_games.is_empty() {
         return Ok(DuplicateRemoval {
             removed: 0,
@@ -205,7 +254,8 @@ pub fn remove_duplicates(
             cancelled: true,
         });
     }
-    let removed = query::remove_duplicates(&conn)?;
+    // Exactly the games that were saved, not a second search for them.
+    let removed = query::delete_games(&conn, &duplicates)?;
     Ok(DuplicateRemoval {
         removed,
         saved: Some(target),
@@ -296,22 +346,6 @@ pub fn remove_empty_games(
         cancel,
     )?;
     Ok(EmptyRemoval { removed, cancelled })
-}
-
-/// Rebuild the position index of every game (for databases imported before
-/// the index covered whole games).
-pub fn rebuild_position_index(
-    path: &Path,
-    progress: &mut dyn FnMut(u64, u64),
-    cancel: &AtomicBool,
-) -> Result<u64, DbError> {
-    import::rebuild_position_index(path, progress, cancel)
-}
-
-/// Delete the position index and compact the database file.
-pub fn remove_position_index(path: &Path, cancel: &AtomicBool) -> Result<u64, DbError> {
-    let conn = store::connection(path)?;
-    query::remove_position_index(&conn, cancel)
 }
 
 /// Delete a database file and SQLite's sidecar files.
@@ -443,48 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_position_index_deletes_its_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("positions.sbd");
-        create(&db, "T", "").unwrap();
-        let conn = store::connection(&db).unwrap();
-        conn.execute("INSERT INTO players(name, norm) VALUES('A', 'a')", [])
-            .unwrap();
-        conn.execute("INSERT INTO players(name, norm) VALUES('B', 'b')", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO games(white_id, black_id, ply_count, flags, pgn, dedupe, added_at)
-             VALUES(1, 2, 2, 0, ?1, ?2, 0)",
-            rusqlite::params![
-                b"[White \"A\"]\n[Black \"B\"]\n\n1. e4 e5 *\n\n".as_slice(),
-                [1u8; 8].as_slice(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO positions(game_id, hash, ply) VALUES(1, 42, 0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO positions(game_id, hash, ply) VALUES(1, 43, 1)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
-        assert_eq!(
-            remove_position_index(&db, &std::sync::atomic::AtomicBool::new(false)).unwrap(),
-            2
-        );
-        let conn = store::connection(&db).unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM positions", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 0);
-    }
-
-    #[test]
     fn the_default_path_never_collides_with_an_existing_database() {
         // Only the shape is checked here; the real folder is the user's home.
         let path = default_database_path(Path::new("/tmp/LumbrasGigabase_OTB_2025.pgn"));
@@ -519,7 +511,6 @@ mod tests {
             &db,
             Path::new(&source),
             &ImportOptions {
-                index_positions: std::env::var_os("SILICONBOARD_TEST_INDEX").is_some(),
                 validate_moves: false,
             },
             &mut |progress| {
@@ -562,6 +553,40 @@ mod tests {
         let t = std::time::Instant::now();
         let total = count(&db, &GameFilter::default()).unwrap();
         println!("count {total} in {:?}", t.elapsed());
+
+        let ruy_lopez = "1. e4 e5 2. Nf3 Nc6 3. Bb5 *";
+        for (name, moves) in [
+            ("start", "*"),
+            ("Ruy Lopez", ruy_lopez),
+            ("1. h4", "1. h4 *"),
+        ] {
+            let filter = GameFilter {
+                position: Some(PositionTarget::from(
+                    &crate::chess::pgn::parse_pgn(moves).unwrap(),
+                )),
+                ..GameFilter::default()
+            };
+            let t = std::time::Instant::now();
+            let matched = count(&db, &filter).unwrap();
+            println!("position {name}: {matched} in {:?}", t.elapsed());
+        }
+
+        let target = dir.path().join("export.pgn");
+        let t = std::time::Instant::now();
+        let written = export_pgn(
+            &db,
+            &GameFilter::default(),
+            SortKey::Id,
+            SortDir::Asc,
+            &target,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        println!("exported {written} in {:?}", t.elapsed());
+        if let Some(keep) = std::env::var_os("SILICONBOARD_TEST_EXPORT") {
+            std::fs::copy(&target, keep).unwrap();
+        }
 
         let filter = GameFilter {
             player: "carlsen".to_string(),
@@ -616,7 +641,6 @@ mod tests {
             &db,
             Path::new(&source),
             &ImportOptions {
-                index_positions: false,
                 validate_moves: false,
             },
             &mut |progress| {
@@ -659,7 +683,6 @@ mod diagnostics {
     //! they need a file outside the repository.
 
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     /// ```text
     /// SILICONBOARD_TEST_DB=~/Documents/.../base.sbd \
@@ -670,20 +693,14 @@ mod diagnostics {
     fn db_diagnose() {
         let path = std::env::var_os("SILICONBOARD_TEST_DB").expect("set SILICONBOARD_TEST_DB");
         let path = std::path::PathBuf::from(path);
-        if std::env::var_os("SILICONBOARD_TEST_REBUILD").is_some() {
-            let cancel = AtomicBool::new(false);
-            let indexed = rebuild_position_index(
-                &path,
-                &mut |done, total| {
-                    if done == total {
-                        println!("indexed {done}/{total} games");
-                    }
-                },
-                &cancel,
-            )
-            .unwrap();
-            println!("rebuilt index for {indexed} games");
-        }
+        // Converts a database of an older build.
+        let started = std::time::Instant::now();
+        let info = open(&path).unwrap();
+        println!(
+            "opened {} games in {:?}",
+            info.game_count,
+            started.elapsed()
+        );
         let total = count(&path, &GameFilter::default()).unwrap();
         println!("total {total}");
 
@@ -719,9 +736,8 @@ mod diagnostics {
                 }
                 game.goto_ply(ply);
                 let fen = game.fen();
-                let key = game.zobrist();
                 let filter = GameFilter {
-                    position: Some(key),
+                    position: Some(PositionTarget::from(&game)),
                     ..GameFilter::default()
                 };
                 println!("ply {ply}: fen {fen} -> {:?}", count(&path, &filter));
@@ -806,25 +822,11 @@ mod diagnostics {
         // An exact FEN check, when one is given.
         if let Some(fen) = std::env::var_os("SILICONBOARD_TEST_FEN") {
             let fen = fen.to_string_lossy().into_owned();
-            let key = crate::gui::database_ui::position_hash_for_tests(&fen);
-            println!("fen key {key:?}");
-            if let Some(key) = key {
-                let filter = GameFilter {
-                    position: Some(key),
-                    ..GameFilter::default()
-                };
-                println!("fen matches: {:?}", count(&path, &filter));
-                let conn = store::connection(&path).unwrap();
-                let rows: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM positions WHERE hash = ?1",
-                        [key as i64],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(-1);
-                println!("positions with that key: {rows}");
-            }
+            let filter = GameFilter {
+                position: crate::gui::database_ui::position_target(&fen),
+                ..GameFilter::default()
+            };
+            println!("fen matches: {:?}", count(&path, &filter));
         }
-        let _ = AtomicBool::new(false);
     }
 }

@@ -1,10 +1,9 @@
--- SiliconBoard database schema, version 1.
+-- SiliconBoard database schema, version 3.
 --
--- One `.sbd` file is one SQLite database holding many chess games. The games
--- themselves are stored as the PGN text they were imported from (deflate-
--- compressed since 1.4.2), so comments, variations, NAGs and unknown tags
--- survive; the columns beside it exist only for filtering and for the game
--- table.
+-- One `.sbd` file is one SQLite database holding many chess games. The columns
+-- of `games` exist for filtering and for the game table; `pgn` holds the rest
+-- of the game (see `codec.rs`), so comments, variations, NAGs and unknown tags
+-- survive.
 --
 -- Column notes:
 --   * `date_key` is `yyyymmdd` with unknown month/day filled as 01/01 and
@@ -13,16 +12,19 @@
 --   * `result` is 0 white wins, 1 black wins, 2 draw, 3 unknown.
 --   * `flags` is a bit set: 1 deleted, 2 has variations, 4 has comments,
 --     8 has NAGs, 16 starts from a FEN position.
---   * `pgn` is a BLOB: since 1.4.2 it holds deflate-compressed bytes with an
---     `SBZ1` marker when that is smaller than the text (see `store.rs`);
---     databases from older builds hold the verbatim text and still read.
---   * `dedupe` is an 8-byte fingerprint (see `dedupe.rs`). The index is not
---     unique: a source file may contain the same game twice, and the importer
---     keeps both so the housekeeping action can show what it removes. A
---     repeated import is still a no-op, because the importer only compares
---     against rows that were there before it started.
---   * `positions` is filled only when the import asked for position indexing;
---     it maps a Polyglot key to the game and ply it occurs at.
+--   * `pgn` refers to the other columns of the row. Changing one of them, or a
+--     name it points to, changes the PGN of the game.
+--   * `annotator` is only there to search for; the PGN has its own copy.
+--   * `dedupe` is an 8-byte fingerprint (see `dedupe.rs`). A source file may
+--     contain the same game twice, and the importer keeps both so the
+--     housekeeping action can show what it removes. A repeated import is still
+--     a no-op, because the importer compares against the games that were there
+--     before it started.
+--
+-- The search indexes are in `indexes.sql`: a large import creates them last.
+-- Version 1 stored the text of every game and had a `positions` table with one
+-- row per half-move. Version 2 had no `annotator`, and no `eco` for games
+-- without that tag. `upgrade.rs` converts such files.
 
 CREATE TABLE db_info (
   key   TEXT PRIMARY KEY,
@@ -51,35 +53,14 @@ CREATE TABLE games (
   black_elo   INTEGER,
   white_title TEXT,
   black_title TEXT,
-  eco         TEXT,                            -- "B90"
+  eco         TEXT,                            -- "B90", from the moves without a tag
   ply_count   INTEGER NOT NULL DEFAULT 0,      -- mainline half-moves, not validated
   start_fen   TEXT,                            -- NULL = standard start
   termination TEXT,
   time_control TEXT,
+  annotator   TEXT,
   flags       INTEGER NOT NULL DEFAULT 0,
-  pgn         BLOB    NOT NULL,                -- PGN of this game (deflate, see store.rs)
+  pgn         BLOB    NOT NULL,                -- the game (see codec.rs)
   dedupe      BLOB    NOT NULL,                -- 8-byte fingerprint
   added_at    INTEGER NOT NULL                 -- unix seconds
 );
-
-CREATE INDEX games_white  ON games(white_id, date_key);
-CREATE INDEX games_black  ON games(black_id, date_key);
-CREATE INDEX games_date   ON games(date_key);
-CREATE INDEX games_result ON games(result, date_key);
-CREATE INDEX games_eco    ON games(eco, date_key);
-CREATE INDEX games_welo   ON games(white_elo);
-CREATE INDEX games_belo   ON games(black_elo);
-CREATE INDEX games_dedupe ON games(dedupe);
-
-CREATE TABLE positions (
-  game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-  hash    INTEGER NOT NULL,                    -- Polyglot key, u64 as i64
-  ply     INTEGER NOT NULL
-);
-
--- The position filter asks "does this game contain this position?", so the
--- index is keyed by the game first. The rows are also written in game order
--- during an import, which keeps this index's inserts sequential. The old
--- `(hash, game_id, ply)` primary key made every insert a random B-tree write
--- and was the slow part of indexing a large collection.
-CREATE INDEX positions_game ON positions(game_id, hash);

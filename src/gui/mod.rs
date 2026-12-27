@@ -5,6 +5,7 @@
 //! src/gui/
 //! ├── mod.rs        ← module index
 //! ├── theme.rs      ← dark palette and egui visuals
+//! ├── analysis_ui.rs ← analysis of a whole game: dialog and evaluation curve
 //! ├── board_view.rs ← chess board: paint, click / drag, promotion modal
 //! ├── eval_panel.rs ← right panel: engine cards, eval bar, opening book
 //! ├── figurines.rs ← SAN piece letters as figurines (PV and move list)
@@ -18,10 +19,13 @@
 //! └── time_control.rs ← clock labels above the board and the time-control dialog
 //! ```
 
+pub mod analysis_ui;
 pub mod board_view;
 pub mod database_ui;
 pub mod eval_panel;
+pub mod explorer;
 pub mod figurines;
+pub mod game_details;
 pub mod menu_bar;
 pub mod options_dialog;
 pub mod pgn_panel;

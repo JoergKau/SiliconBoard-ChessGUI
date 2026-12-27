@@ -16,6 +16,8 @@ use crate::gui::theme;
 pub enum MenuAction {
     /// Game → New game.
     NewGame,
+    /// Game → Back to the unsaved game: the one the board showed before.
+    RestoreGame,
     /// Game → Setup board…: edit the current position in the right panel.
     OpenSetupBoard,
     /// Game → Start from here…: two engines play the FEN in the top bar.
@@ -60,6 +62,12 @@ pub enum MenuAction {
     ToggleTablebases,
     /// An engine card's play/pause toggle (`0` = A, `1` = B).
     ToggleEngine(usize),
+    /// The evaluation panel: show this many lines per engine.
+    SetAnalysisLines(u32),
+    /// A click on an engine line: add it to the game.
+    AddEngineLine { slot: usize, line: usize },
+    /// Engine → Analyse game…: open the dialog.
+    OpenGameAnalysis,
     /// Engine → Load PolyGlot book…
     LoadBook,
     /// View → Board theme: switch to the image at this index in the theme list.
@@ -80,6 +88,10 @@ pub enum MenuAction {
     ShowDatabase,
     /// Database → Close database: forget the open database.
     CloseDatabase,
+    /// Game → Game details…, Database → Save game…: open the dialog.
+    OpenGameDetails,
+    /// Database → Opening explorer: show or hide it.
+    ToggleExplorer,
     /// Tournament → New tournament…: open the engine-match dialog.
     OpenTournament,
     /// Tournament → Stop tournament: stop the running match.
@@ -136,6 +148,8 @@ pub struct MenuState<'a> {
     pub analysis_arrows: bool,
     /// Number of moves played, shown in the Game menu.
     pub ply_count: usize,
+    /// Whether an unsaved game was replaced and can be brought back.
+    pub shelved_game: bool,
     /// Whether a tournament is currently playing games.
     pub tournament_running: bool,
     /// Whether a tournament result is available to show.
@@ -144,6 +158,8 @@ pub struct MenuState<'a> {
     pub pgn_games_available: bool,
     /// Whether a database is open, so its windows can be shown or closed.
     pub database_loaded: bool,
+    /// Whether the opening explorer is switched on.
+    pub opening_explorer: bool,
 }
 
 /// The flat toolbar look: padded outlined buttons, a slightly
@@ -192,6 +208,25 @@ pub fn show(ui: &mut Ui, state: &MenuState, fen_input: &mut String) -> Option<Me
         ui.menu_button("Game", |ui| {
             if ui.button("New game").clicked() {
                 action = Some(MenuAction::NewGame);
+                ui.close();
+            }
+            let restore = ui
+                .add_enabled(
+                    state.shelved_game,
+                    egui::Button::new("Back to the unsaved game"),
+                )
+                .on_hover_text("Changes places with the game on the board")
+                .on_disabled_hover_text("No unsaved game was replaced.");
+            if restore.clicked() {
+                action = Some(MenuAction::RestoreGame);
+                ui.close();
+            }
+            if ui
+                .button("Game details…")
+                .on_hover_text("Players, event, date, result and the other tags")
+                .clicked()
+            {
+                action = Some(MenuAction::OpenGameDetails);
                 ui.close();
             }
             if ui
@@ -301,6 +336,15 @@ pub fn show(ui: &mut Ui, state: &MenuState, fen_input: &mut String) -> Option<Me
                     action = Some(MenuAction::LoadEngine(slot));
                     ui.close();
                 }
+            }
+            ui.separator();
+            if ui
+                .button("Analyse game…")
+                .on_hover_text("Evaluate every move and mark the mistakes")
+                .clicked()
+            {
+                action = Some(MenuAction::OpenGameAnalysis);
+                ui.close();
             }
             ui.separator();
             for (slot, ready) in state.options_ready.iter().enumerate() {
@@ -461,6 +505,25 @@ pub fn show(ui: &mut Ui, state: &MenuState, fen_input: &mut String) -> Option<Me
                 .on_disabled_hover_text("Open a database first.");
             if show.clicked() {
                 action = Some(MenuAction::ShowDatabase);
+                ui.close();
+            }
+            let save = ui
+                .add_enabled(has_database, egui::Button::new("Save game…"))
+                .on_hover_text("Put the game on the board into the open database")
+                .on_disabled_hover_text("Open or create a database first.");
+            if save.clicked() {
+                action = Some(MenuAction::OpenGameDetails);
+                ui.close();
+            }
+            let explorer = ui
+                .add_enabled(
+                    has_database,
+                    egui::Button::selectable(state.opening_explorer, "Opening explorer"),
+                )
+                .on_hover_text("What was played in the position on the board, beside the board")
+                .on_disabled_hover_text("Open a database first.");
+            if explorer.clicked() {
+                action = Some(MenuAction::ToggleExplorer);
                 ui.close();
             }
             let close = ui

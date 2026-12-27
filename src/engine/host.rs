@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::engine::analysis::{AnalysisSession, AnalysisStatus, SearchGoal};
-use crate::engine::protocol::{
-    EngineCommand, EngineEvent, EngineStats, GoControl, Score, UciOption,
-};
+use crate::engine::analysis::{AnalysisSession, AnalysisStatus, SearchGoal, SearchPosition};
+use crate::engine::protocol::{EngineCommand, EngineEvent, EngineStats, GoControl, UciOption};
 use crate::engine::watchdog::{StallReason, Timing, Watchdog};
 use crate::engine::{EngineProcess, InfoSlot, ParsedUciLine};
+
+/// How long an engine may take to get ready for a new game. Clearing even a
+/// very large hash table takes a few seconds.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most queued engine events handled in one frame. `info` lines never reach
 /// the queue (the reader merges them into one slot), so this only matters for
@@ -39,6 +41,8 @@ pub struct EngineView {
     pub status: AnalysisStatus,
     /// Statistics of the current search.
     pub stats: EngineStats,
+    /// Statistics of its second and further lines.
+    pub more: Vec<EngineStats>,
     /// Turn of the position the current or last search ran on. The score and
     /// the PV belong to that position — not to the game's current one — so a
     /// finished engine's card keeps its value while the other engine moves.
@@ -60,7 +64,7 @@ pub struct EngineHost {
     analysis: AnalysisSession,
     /// The engine's deadlines, shared with its reader and monitor tasks.
     watchdog: Arc<Mutex<Watchdog>>,
-    /// Principal `info` statistics the reader has merged since the last pump.
+    /// The `info` statistics the reader has merged since the last pump.
     info: InfoSlot,
     /// Side to move in the last position sent, which decides the clock of a
     /// clock search.
@@ -68,6 +72,8 @@ pub struct EngineHost {
     /// Full-move number of the last position sent, for the PV numbering of a
     /// frozen card.
     search_fullmove: u32,
+    /// When the last new game was announced.
+    preparing_since: Instant,
 }
 
 impl EngineHost {
@@ -102,6 +108,7 @@ impl EngineHost {
             info,
             white_to_move: true,
             search_fullmove: 1,
+            preparing_since: Instant::now(),
         };
         let handshake = host.analysis.handshake();
         host.dispatch(handshake);
@@ -117,15 +124,20 @@ impl EngineHost {
 
     /// Turn analysis on or off and point it at `fen` with `goal`. The position
     /// is set first, so switching on starts a search on the new position.
-    pub fn set_analysis(&mut self, enabled: bool, fen: &str, goal: SearchGoal) {
-        self.set_position(fen, goal);
+    pub fn set_analysis(
+        &mut self,
+        enabled: bool,
+        position: impl Into<SearchPosition>,
+        goal: SearchGoal,
+    ) {
+        self.set_position(position, goal);
         let commands = self.analysis.set_enabled(enabled);
         self.dispatch(commands);
     }
 
     /// Point the engine at `fen` with `goal`. Repeating both is free.
-    pub fn set_position(&mut self, fen: &str, goal: SearchGoal) {
-        let commands = self.analysis.set_target(fen, goal);
+    pub fn set_position(&mut self, position: impl Into<SearchPosition>, goal: SearchGoal) {
+        let commands = self.analysis.set_target(position, goal);
         self.dispatch(commands);
     }
 
@@ -152,15 +164,28 @@ impl EngineHost {
         self.analysis.take_engine_move()
     }
 
-    /// The score of a finished evaluation, once (see `AnalysisSession::take_evaluation`).
-    pub fn take_evaluation(&mut self) -> Option<Option<Score>> {
+    /// Show this many lines when analysing.
+    pub fn set_lines(&mut self, lines: u32) {
+        let commands = self.analysis.set_lines(lines);
+        self.dispatch(commands);
+    }
+
+    /// The result of a finished evaluation, once (see `AnalysisSession::take_evaluation`).
+    pub fn take_evaluation(&mut self) -> Option<EngineStats> {
         self.analysis.take_evaluation()
     }
 
     /// A new game starts in this engine (`ucinewgame`, after any running search).
     pub fn new_game(&mut self) {
         let commands = self.analysis.new_game();
+        self.preparing_since = Instant::now();
         self.dispatch(commands);
+    }
+
+    /// Whether the engine is still getting ready for a new game. The clocks
+    /// wait for it.
+    pub fn is_preparing(&self) -> bool {
+        self.analysis.is_preparing()
     }
 
     /// Drain every pending engine event and react to it. Call once per frame.
@@ -182,12 +207,13 @@ impl EngineHost {
         let mut changed = before != self.analysis.status();
         // The merged `info` comes first: the `bestmove` that follows it in the
         // queue must find its statistics already applied.
-        let pending = self
-            .info
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(stats) = pending {
+        let pending = std::mem::take(
+            &mut *self
+                .info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for stats in pending.into_values() {
             changed = true;
             let commands = self.analysis.on_event(&EngineEvent::Info(stats));
             self.dispatch(commands);
@@ -224,6 +250,15 @@ impl EngineHost {
                     );
                 }
             }
+        }
+        if self.analysis.is_preparing() && self.preparing_since.elapsed() > PREPARE_TIMEOUT {
+            // Search anyway: the watchdog then finds out whether it still works.
+            log::warn!(
+                "{} does not say that it is ready for the new game",
+                self.process.binary().display()
+            );
+            let commands = self.analysis.stop_preparing();
+            self.dispatch(commands);
         }
         // Only a running search is watched: an idle engine needs no heartbeat,
         // so a finished game leaves it quiet.
@@ -296,6 +331,7 @@ impl EngineHost {
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             status: self.analysis.status(),
             stats: self.analysis.stats().clone(),
+            more: self.analysis.more_lines().cloned().collect(),
             search_white_to_move: self.white_to_move,
             search_fullmove: self.search_fullmove,
             searched_fen: self.analysis.searched_fen().map(str::to_string),
@@ -328,7 +364,10 @@ impl EngineHost {
         let now = Instant::now();
         for command in commands {
             match &command {
-                EngineCommand::SetPosition { fen: Some(fen), .. } => {
+                EngineCommand::SetPosition { .. } => {
+                    // The command starts at the first position of the game; the
+                    // searched one is where its moves lead.
+                    let fen = self.analysis.searched_fen().unwrap_or_default();
                     self.white_to_move = fen.split_whitespace().nth(1) != Some("b");
                     self.search_fullmove = fen
                         .split_whitespace()
@@ -918,7 +957,7 @@ mod tests {
         let merged = slot
             .lock()
             .unwrap()
-            .clone()
+            .remove(&1)
             .expect("the info lines were merged");
         assert_eq!(merged.depth, Some(300), "the latest depth is kept");
         assert_eq!(
